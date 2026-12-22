@@ -1,0 +1,1352 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use winreg::enums::*;
+use winreg::RegKey;
+
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus::*;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// ---------- constants ----------
+
+const WM_TRAY: u32 = 0x8001;
+const IDM_TOGGLE: usize = 1001;
+const IDM_EXIT: usize = 1002;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_POLL: usize = 2;
+
+// design-space (logical px at 96 DPI) dimensions
+const W_COMPACT: f32 = 64.0;
+const H_COMPACT: f32 = 24.0;
+const W_EXPANDED: f32 = 360.0;
+const H_EXPANDED: f32 = 400.0;
+
+const C_PANEL: u32 = 0xFF0A0A0C;
+const C_CARD: u32 = 0xFF17171A;
+const C_CARD2: u32 = 0xFF232327;
+const C_CARD3: u32 = 0xFF2E2E33;
+const C_TEXT: u32 = 0xFFF5F5F7;
+const C_MUTED: u32 = 0xFF8E8E93;
+const C_DIM: u32 = 0xFF636366;
+const C_ACCENT: u32 = 0xFF4C8DFF;
+const C_ACCENT2: u32 = 0xFF7FB0FF;
+const C_GREEN: u32 = 0xFF32D74B;
+const C_RED: u32 = 0xFFFF5A5F;
+
+const HIT_PREV: i32 = 1;
+const HIT_PLAY: i32 = 2;
+const HIT_NEXT: i32 = 3;
+const HIT_MUTE: i32 = 4;
+const HIT_TRACK: i32 = 5;
+const HIT_SOUND: i32 = 6;
+const HIT_BT: i32 = 7;
+const HIT_REFRESH: i32 = 8;
+const HIT_EXIT: i32 = 9;
+const HIT_CLOSE: i32 = 10;
+
+// ---------- data ----------
+
+#[derive(Clone)]
+struct Device {
+    name: String,
+    address: Option<String>,
+    profiles: Vec<String>,
+}
+
+struct State {
+    anim: f32,
+    target: f32,
+    hover_item: i32,
+    dragging_volume: bool,
+    devices: Vec<Device>,
+    volume: f32,
+    muted: bool,
+    audio_ok: bool,
+    ticks: u32,
+    leave_since: Option<Instant>,
+    visible: bool,
+}
+
+impl State {
+    fn is_gts(&self) -> bool {
+        self.current()
+            .map(|d| {
+                let n = d.name.to_lowercase();
+                n.contains("gts-1468") || n.contains("greatnice")
+            })
+            .unwrap_or(false)
+    }
+
+    fn current(&self) -> Option<&Device> {
+        if self.devices.is_empty() {
+            None
+        } else {
+            Some(&self.devices[0])
+        }
+    }
+
+    fn connected(&self) -> bool {
+        !self.devices.is_empty()
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static SURF: RefCell<Option<Layer>> = const { RefCell::new(None) };
+    static FONTS: RefCell<FontCache> = RefCell::new(FontCache::new());
+}
+
+// ---------- GDI+ helpers ----------
+
+struct FontCache {
+    ready: bool,
+    ui: *mut GpFontFamily,
+    icons: *mut GpFontFamily,
+    fonts: HashMap<(u8, i32), *mut GpFont>,
+    fmt_near: *mut GpStringFormat,
+    fmt_center: *mut GpStringFormat,
+    fmt_far: *mut GpStringFormat,
+    fmt_measure: *mut GpStringFormat,
+}
+
+impl FontCache {
+    fn new() -> Self {
+        Self {
+            ready: false,
+            ui: std::ptr::null_mut(),
+            icons: std::ptr::null_mut(),
+            fonts: HashMap::new(),
+            fmt_near: std::ptr::null_mut(),
+            fmt_center: std::ptr::null_mut(),
+            fmt_far: std::ptr::null_mut(),
+            fmt_measure: std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn init(&mut self) {
+        if self.ready {
+            return;
+        }
+        let mut family = std::ptr::null_mut();
+        for name in [w!("Segoe UI Variable Display"), w!("Segoe UI")] {
+            if GdipCreateFontFamilyFromName(name, std::ptr::null_mut(), &mut family) == Status(0) {
+                break;
+            }
+            family = std::ptr::null_mut();
+        }
+        self.ui = family;
+        let mut icons = std::ptr::null_mut();
+        if GdipCreateFontFamilyFromName(w!("Segoe MDL2 Assets"), std::ptr::null_mut(), &mut icons) != Status(0) {
+            GdipCreateFontFamilyFromName(w!("Segoe UI Symbol"), std::ptr::null_mut(), &mut icons);
+        }
+        self.icons = icons;
+
+        self.fmt_near = make_format(StringAlignmentNear);
+        self.fmt_center = make_format(StringAlignmentCenter);
+        self.fmt_far = make_format(StringAlignmentFar);
+        self.fmt_measure = {
+            let mut f = std::ptr::null_mut();
+            GdipCreateStringFormat(0, 0, &mut f);
+            f
+        };
+        self.ready = true;
+    }
+
+    unsafe fn font(&mut self, size: f32, bold: bool, icons: bool) -> *mut GpFont {
+        let key = ((bold as u8) | if icons { 2 } else { 0 }, (size * 10.0) as i32);
+        if let Some(f) = self.fonts.get(&key) {
+            return *f;
+        }
+        let family = if icons { self.icons } else { self.ui };
+        let mut f = std::ptr::null_mut();
+        let style = if bold { FontStyleBold.0 } else { FontStyleRegular.0 };
+        GdipCreateFont(family, size, style, UnitPixel, &mut f);
+        self.fonts.insert(key, f);
+        f
+    }
+}
+
+unsafe fn make_format(align: StringAlignment) -> *mut GpStringFormat {
+    let mut f = std::ptr::null_mut();
+    GdipCreateStringFormat(0, 0, &mut f);
+    if !f.is_null() {
+        GdipSetStringFormatAlign(f, align);
+        GdipSetStringFormatLineAlign(f, StringAlignmentCenter);
+        GdipSetStringFormatTrimming(f, StringTrimmingEllipsisCharacter);
+        GdipSetStringFormatFlags(f, StringFormatFlagsNoWrap.0);
+    }
+    f
+}
+
+fn color_with_alpha(color: u32, alpha: f32) -> u32 {
+    let a = ((color >> 24) & 0xFF) as f32 * alpha.clamp(0.0, 1.0);
+    (color & 0x00FF_FFFF) | ((a as u32) << 24)
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+// ---------- COM audio ----------
+
+fn with_endpoint<T>(f: impl FnOnce(&IAudioEndpointVolume) -> T) -> Option<T> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let ep: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        Some(f(&ep))
+    }
+}
+
+fn read_audio() -> Option<(f32, bool)> {
+    with_endpoint(|ep| unsafe {
+        let v = ep.GetMasterVolumeLevelScalar().ok()?;
+        let m = ep.GetMute().ok()?.as_bool();
+        Some((v.clamp(0.0, 1.0), m))
+    })
+    .flatten()
+}
+
+fn write_volume(v: f32) {
+    with_endpoint(|ep| unsafe {
+        let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+    });
+}
+
+fn toggle_mute(m: bool) {
+    with_endpoint(|ep| unsafe {
+        let _ = ep.SetMute(m, std::ptr::null());
+    });
+}
+// ---------- device discovery ----------
+
+fn clean_desc(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('@') && !s.contains(';') {
+        return String::new();
+    }
+    let candidate = if let Some(idx) = s.rfind(';') { &s[idx + 1..] } else { s };
+    let candidate = candidate.trim();
+    if candidate.is_empty()
+        || candidate.starts_with('@')
+        || candidate.contains('%')
+        || candidate.contains('\\')
+        || candidate.contains("BThenum")
+    {
+        return String::new();
+    }
+    candidate.to_string()
+}
+
+fn profile_from_key(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("{0000") {
+        return None;
+    }
+    if lower.contains("0000110b") {
+        Some("A2DP")
+    } else if lower.contains("0000110c") || lower.contains("0000110e") {
+        Some("AVRCP")
+    } else if lower.contains("00001124") {
+        Some("HID")
+    } else if lower.contains("00001105") || lower.contains("00001108") {
+        Some("HFP")
+    } else if lower.contains("00001101") {
+        Some("Serial")
+    } else if lower.contains("00001116") {
+        Some("PAN")
+    } else {
+        None
+    }
+}
+
+fn discover() -> Vec<Device> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let std::result::Result::Ok(root) = hklm.open_subkey("SYSTEM\\CurrentControlSet\\Enum\\BTHENUM") else {
+        return Vec::new();
+    };
+    let mut map: HashMap<String, Device> = HashMap::new();
+
+    // 1) parent DEV_ keys: real user-facing Bluetooth devices
+    for key_name in root.enum_keys().filter_map(Result::ok) {
+        let upper = key_name.to_ascii_uppercase();
+        let Some(hex) = upper.strip_prefix("DEV_") else { continue };
+        let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() != 12 {
+            continue;
+        }
+        let std::result::Result::Ok(dev) = root.open_subkey(&key_name) else { continue };
+        let address: String = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| std::str::from_utf8(pair).unwrap_or("00").to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut name = String::new();
+        for raw in ["FriendlyName", "DeviceDesc"] {
+            if let std::result::Result::Ok(v) = dev.get_value::<String, _>(raw) {
+                let c = clean_desc(&v);
+                if !c.is_empty() {
+                    name = c;
+                    break;
+                }
+            }
+        }
+        for child_name in dev.enum_keys().filter_map(Result::ok) {
+            if !name.is_empty() {
+                break;
+            }
+            if let std::result::Result::Ok(child) = dev.open_subkey(&child_name) {
+                for raw in ["FriendlyName", "DeviceDesc"] {
+                    if let std::result::Result::Ok(v) = child.get_value::<String, _>(raw) {
+                        let c = clean_desc(&v);
+                        if !c.is_empty() {
+                            name = c;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if name.is_empty() {
+            continue;
+        }
+        map.insert(
+            hex,
+            Device {
+                name,
+                address: Some(address),
+                profiles: Vec::new(),
+            },
+        );
+    }
+
+    // 2) protocol keys {UUID}_VID&...: attach profile info to the matching device
+    for key_name in root.enum_keys().filter_map(Result::ok) {
+        let Some(profile) = profile_from_key(&key_name) else { continue };
+        let std::result::Result::Ok(dev) = root.open_subkey(&key_name) else { continue };
+        let key_upper = key_name.to_ascii_uppercase();
+        for child_name in dev.enum_keys().filter_map(Result::ok) {
+            let child_upper = child_name.to_ascii_uppercase();
+            let mut target: Option<String> = None;
+            for (addr_hex, _) in map.iter() {
+                if child_upper.contains(addr_hex.as_str()) || key_upper.ends_with(addr_hex.as_str()) {
+                    target = Some(addr_hex.clone());
+                    break;
+                }
+            }
+            if let Some(addr_hex) = target {
+                if let Some(entry) = map.get_mut(&addr_hex) {
+                    let p = profile.to_string();
+                    if !entry.profiles.contains(&p) {
+                        entry.profiles.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut devices: Vec<Device> = map
+        .into_values()
+        .filter(|d| !d.profiles.is_empty())
+        .collect();
+    devices.sort_by(|a, b| {
+        let a2dp = |d: &Device| d.profiles.iter().any(|p| p == "A2DP");
+        a2dp(b)
+            .cmp(&a2dp(a))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices
+}
+// ---------- media keys ----------
+
+fn send_key(key: u16) {
+    unsafe {
+        let _ = keybd_event(key as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        let _ = keybd_event(key as u8, 0, KEYBD_EVENT_FLAGS(2), 0);
+    }
+}
+
+// ---------- layout ----------
+
+fn expanded_hits() -> Vec<(i32, (f32, f32, f32, f32))> {
+    let w = W_EXPANDED;
+    let card_x = 16.0;
+    let card_w = w - 32.0;
+    let total = 38.0 + 14.0 + 46.0 + 14.0 + 38.0;
+    let x1 = card_x + (card_w - total) / 2.0;
+    let x2 = x1 + 38.0 + 14.0;
+    let x3 = x2 + 46.0 + 14.0;
+    let cy = 114.0;
+    vec![
+        (HIT_PREV, (x1 - 5.0, cy - 23.0, 48.0, 46.0)),
+        (HIT_PLAY, (x2 - 5.0, cy - 27.0, 56.0, 54.0)),
+        (HIT_NEXT, (x3 - 5.0, cy - 23.0, 48.0, 46.0)),
+        (HIT_MUTE, (24.0, 140.0, 34.0, 32.0)),
+        (HIT_TRACK, (56.0, 140.0, 232.0, 32.0)),
+        (HIT_SOUND, (16.0, 350.0, 72.0, 34.0)),
+        (HIT_BT, (96.0, 350.0, 94.0, 34.0)),
+        (HIT_REFRESH, (198.0, 350.0, 80.0, 34.0)),
+        (HIT_EXIT, (w - 16.0 - 58.0, 350.0, 58.0, 34.0)),
+        (HIT_CLOSE, (w - 48.0, 10.0, 40.0, 40.0)),
+    ]
+}
+
+fn hit_test(dx: f32, dy: f32) -> i32 {
+    for (id, (x, y, w, h)) in expanded_hits() {
+        if dx >= x && dx <= x + w && dy >= y && dy <= y + h {
+            return id;
+        }
+    }
+    -1
+}
+// ---------- drawing ----------
+
+const F_OK: Status = Status(0);
+
+unsafe fn rr_path(x: f32, y: f32, w: f32, h: f32, r: [f32; 4]) -> *mut GpPath {
+    let mut p = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut p) != F_OK {
+        return p;
+    }
+    let [tl, tr, br, bl] = [r[0].min(w / 2.0).min(h / 2.0), r[1].min(w / 2.0).min(h / 2.0), r[2].min(w / 2.0).min(h / 2.0), r[3].min(w / 2.0).min(h / 2.0)];
+    let mut cx: f32;
+    let mut cy: f32;
+    if tl > 0.0 {
+        GdipAddPathArc(p, x, y, tl * 2.0, tl * 2.0, 180.0, 90.0);
+    } else {
+        GdipAddPathLine(p, x, y, x, y);
+    }
+    cx = x + w - tr;
+    cy = y;
+    GdipAddPathLine(p, x + tl, y, cx, cy);
+    if tr > 0.0 {
+        GdipAddPathArc(p, x + w - tr * 2.0, y, tr * 2.0, tr * 2.0, 270.0, 90.0);
+    }
+    cx = x + w;
+    cy = y + h - br;
+    GdipAddPathLine(p, x + w, y + tr, cx, cy);
+    if br > 0.0 {
+        GdipAddPathArc(p, x + w - br * 2.0, y + h - br * 2.0, br * 2.0, br * 2.0, 0.0, 90.0);
+    }
+    cx = x + bl;
+    cy = y + h;
+    GdipAddPathLine(p, x + w - br, y + h, cx, cy);
+    if bl > 0.0 {
+        GdipAddPathArc(p, x, y + h - bl * 2.0, bl * 2.0, bl * 2.0, 90.0, 90.0);
+    }
+    GdipClosePathFigure(p);
+    p
+}
+
+unsafe fn fill_path(g: *mut GpGraphics, path: *mut GpPath, color: u32) {
+    if path.is_null() { return; }
+    let mut b: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut b) == F_OK {
+        GdipFillPath(g, b as *mut GpBrush, path);
+        GdipDeleteBrush(b as *mut GpBrush);
+    }
+}
+
+unsafe fn fill_rr(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: [f32; 4], color: u32) {
+    if w <= 0.0 || h <= 0.0 { return; }
+    let p = rr_path(x, y, w, h, r);
+    fill_path(g, p, color);
+    if !p.is_null() { GdipDeletePath(p); }
+}
+
+unsafe fn stroke_rr(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: [f32; 4], color: u32, width: f32) {
+    let p = rr_path(x, y, w, h, r);
+    if p.is_null() { return; }
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(color, width, UnitPixel, &mut pen) == F_OK {
+        GdipDrawPath(g, pen, p);
+        GdipDeletePen(pen);
+    }
+    GdipDeletePath(p);
+}
+
+unsafe fn fill_ellipse(g: *mut GpGraphics, cx: f32, cy: f32, rx: f32, ry: f32, color: u32) {
+    let mut b: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut b) == F_OK {
+        GdipFillEllipse(g, b as *mut GpBrush, cx - rx, cy - ry, rx * 2.0, ry * 2.0);
+        GdipDeleteBrush(b as *mut GpBrush);
+    }
+}
+
+unsafe fn fill_rr_gradient(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: [f32; 4], c1: u32, c2: u32, vertical: bool) {
+    if w <= 0.0 || h <= 0.0 { return; }
+    let p = rr_path(x, y, w, h, r);
+    if p.is_null() { return; }
+    let p1 = PointF { X: x, Y: y };
+    let p2 = if vertical { PointF { X: x, Y: y + h } } else { PointF { X: x + w, Y: y } };
+    let mut b: *mut GpLineGradient = std::ptr::null_mut();
+    if GdipCreateLineBrush(&p1, &p2, c1, c2, WrapMode(0), &mut b) == F_OK {
+        GdipFillPath(g, b as *mut GpBrush, p);
+        GdipDeleteBrush(b as *mut GpBrush);
+    }
+    GdipDeletePath(p);
+}
+
+unsafe fn draw_text(g: *mut GpGraphics, text: &str, x: f32, y: f32, w: f32, h: f32, size: f32, bold: bool, color: u32, align: StringAlignment) {
+    if text.is_empty() || w <= 1.0 { return; }
+    let (font, fmt) = FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        let font = f.font(size, bold, false);
+        let fmt = match align.0 {
+            1 => f.fmt_center,
+            2 => f.fmt_far,
+            _ => f.fmt_near,
+        };
+        (font, fmt)
+    });
+    if font.is_null() { return; }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let rect = RectF { X: x, Y: y, Width: w, Height: h };
+    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut brush) != F_OK { return; }
+    GdipDrawString(g, windows::core::PCWSTR(wide.as_ptr()), wide.len() as i32, font, &rect, fmt, brush as *const GpBrush);
+    GdipDeleteBrush(brush as *mut GpBrush);
+}
+
+unsafe fn draw_icon(g: *mut GpGraphics, glyph: u32, cx: f32, cy: f32, size: f32, color: u32) {
+    let ch = char::from_u32(glyph).unwrap_or(' ');
+    let mut buf = [0u16; 2];
+    let s = ch.encode_utf16(&mut buf);
+    let (font, fmt) = FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        (f.font(size, false, true), f.fmt_center)
+    });
+    if font.is_null() { return; }
+    let rect = RectF { X: cx - 20.0, Y: cy - 20.0, Width: 40.0, Height: 40.0 };
+    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut brush) != F_OK { return; }
+    GdipDrawString(g, windows::core::PCWSTR(s.as_ptr()), s.len() as i32, font, &rect, fmt, brush as *const GpBrush);
+    GdipDeleteBrush(brush as *mut GpBrush);
+}
+
+unsafe fn measure(g: *mut GpGraphics, text: &str, size: f32, bold: bool, icons: bool) -> f32 {
+    let (font, fmt) = FONTS.with(|f| {
+        let mut f = f.borrow_mut();
+        (f.font(size, bold, icons), f.fmt_measure)
+    });
+    if font.is_null() { return 0.0; }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let layout = RectF { X: 0.0, Y: 0.0, Width: 600.0, Height: 200.0 };
+    let mut box_ = RectF::default();
+    if GdipMeasureString(g, windows::core::PCWSTR(wide.as_ptr()), wide.len() as i32, font, &layout, fmt, &mut box_, std::ptr::null_mut(), std::ptr::null_mut()) == F_OK {
+        box_.Width
+    } else {
+        text.len() as f32 * size * 0.55
+    }
+}
+
+unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
+    let e = smooth(st.anim);
+
+    // panel: flush with the top edge, rounded bottom corners (phone-notch silhouette)
+    let radius = 26.0;
+    let shape = rr_path(0.0, 0.0, w, h, [0.0, 0.0, radius, radius]);
+    if !shape.is_null() {
+        let p1 = PointF { X: 0.0, Y: 0.0 };
+        let p2 = PointF { X: 0.0, Y: h };
+        let mut b: *mut GpLineGradient = std::ptr::null_mut();
+        if GdipCreateLineBrush(&p1, &p2, 0xFFFFFFFFu32 & 0xFF101014, 0xFF07070A, WrapMode(0), &mut b) == F_OK {
+            GdipFillPath(g, b as *mut GpBrush, shape);
+            GdipDeleteBrush(b as *mut GpBrush);
+        } else {
+            fill_path(g, shape, C_PANEL);
+        }
+    }
+    let comp_alpha = (1.0 - e * 1.5).clamp(0.0, 1.0);
+    let exp_alpha = ((e - 0.35) / 0.65).clamp(0.0, 1.0);
+    if comp_alpha > 0.01 {
+        paint_compact(g, st, w, h, comp_alpha);
+    }
+    if exp_alpha > 0.01 {
+        paint_expanded(g, st, w, h, exp_alpha);
+    }
+    if !shape.is_null() {
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(0x1FFFFFFF, 1.0, UnitPixel, &mut pen) == F_OK {
+            GdipDrawPath(g, pen, shape);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(shape);
+    }
+}
+
+unsafe fn paint_compact(g: *mut GpGraphics, st: &State, w: f32, h: f32, alpha: f32) {
+    let connected = st.connected();
+    let tile = 18.0;
+    let gap = 4.0;
+    let dot_r = 2.4;
+    let group_w = tile + gap + dot_r * 2.0;
+    let x0 = (w - group_w) / 2.0;
+    let cy = h / 2.0;
+
+    // avatar tile
+    fill_rr(g, x0, cy - tile / 2.0, tile, tile, [6.0; 4], color_with_alpha(0xFF1E1E22, alpha));
+    let icon_color = if connected { color_with_alpha(C_ACCENT, alpha) } else { color_with_alpha(C_MUTED, alpha) };
+    draw_icon(g, 0xE702, x0 + tile / 2.0, cy - 0.5, 10.5, icon_color);
+
+    let dot_cx = x0 + tile + gap + dot_r;
+    if connected {
+        fill_ellipse(g, dot_cx, cy, dot_r + 1.6, dot_r + 1.6, color_with_alpha(0x3332D74B, alpha));
+        fill_ellipse(g, dot_cx, cy, dot_r - 0.3, dot_r - 0.3, color_with_alpha(C_GREEN, alpha));
+    } else {
+        fill_ellipse(g, dot_cx, cy, dot_r - 0.3, dot_r - 0.3, color_with_alpha(C_DIM, alpha));
+    }
+}
+unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha: f32) {
+    let w = w.max(W_EXPANDED);
+    let a = |c: u32| color_with_alpha(c, alpha);
+    let hover = st.hover_item;
+    let connected = st.connected();
+    let is_speaker = st
+        .current()
+        .map(|d| d.profiles.iter().any(|p| p == "A2DP"))
+        .unwrap_or(false);
+    let name = st.current().map(|d| d.name.as_str()).unwrap_or("No Bluetooth device");
+    let subtitle = if !connected {
+        "No Bluetooth audio device connected".to_string()
+    } else if is_speaker {
+        "Connected  ·  Bluetooth audio".to_string()
+    } else {
+        format!("Connected  ·  {}", st.current().map(|d| d.profiles.join(" / ")).unwrap_or_default())
+    };
+
+    // ---------- header ----------
+    fill_rr(g, 16.0, 12.0, 40.0, 40.0, [12.0; 4], a(C_CARD2));
+    draw_icon(g, 0xE702, 36.0, 31.5, 20.0, a(if connected { C_ACCENT } else { C_MUTED }));
+    draw_text(g, name, 68.0, 8.0, w - 68.0 - 58.0, 26.0, 18.0, true, a(C_TEXT), StringAlignmentNear);
+    draw_text(g, &subtitle, 68.0, 35.0, w - 68.0 - 58.0, 18.0, 12.0, false, a(C_MUTED), StringAlignmentNear);
+
+    fill_rr(g, w - 46.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_CLOSE { C_CARD3 } else { C_CARD }));
+    draw_icon(g, 0xE711, w - 31.0, 31.0, 12.0, a(if hover == HIT_CLOSE { C_TEXT } else { C_MUTED }));
+
+    // ---------- playback ----------
+    draw_text(g, "PLAYBACK", 16.0, 61.0, 120.0, 13.0, 9.5, true, a(C_DIM), StringAlignmentNear);
+    let card_x = 16.0;
+    let card_w = w - 32.0;
+    fill_rr(g, card_x, 80.0, card_w, 98.0, [20.0; 4], a(C_CARD));
+
+    let cy = 114.0;
+    let total = 38.0 + 14.0 + 46.0 + 14.0 + 38.0;
+    let x1 = card_x + (card_w - total) / 2.0;
+    let x2 = x1 + 38.0 + 14.0;
+    let x3 = x2 + 46.0 + 14.0;
+
+    // previous / next
+    fill_ellipse(g, x1 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_PREV { C_CARD3 } else { C_CARD2 }));
+    draw_icon(g, 0xE892, x1 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_PREV { C_TEXT } else { 0xFFD1D1D6 }));
+    fill_ellipse(g, x3 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_NEXT { C_CARD3 } else { C_CARD2 }));
+    draw_icon(g, 0xE893, x3 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_NEXT { C_TEXT } else { 0xFFD1D1D6 }));
+
+    // play
+    let play_cx = x2 + 23.0;
+    fill_ellipse(g, play_cx, cy, 23.0, 23.0, a(if hover == HIT_PLAY { C_ACCENT2 } else { C_ACCENT }));
+    draw_icon(g, 0xE768, play_cx + 1.5, cy - 0.5, 14.5, a(0xFF0A0A0C));
+
+    // volume row
+    let muted = st.muted;
+    let vol_icon_color = if muted { C_DIM } else if hover == HIT_MUTE { C_TEXT } else { C_MUTED };
+    draw_icon(g, if muted { 0xE74F } else { 0xE767 }, 42.0, 156.0, 15.0, a(vol_icon_color));
+
+    let track_x = 60.0;
+    let track_w = 218.0;
+    let track_y = 152.0;
+    let track_h = 8.0;
+    fill_rr(g, track_x, track_y, track_w, track_h, [4.0; 4], a(C_CARD2));
+    let v = if st.audio_ok { st.volume } else { 0.0 };
+    let fill_w = track_w * v;
+    if fill_w > 0.5 {
+        fill_rr_gradient(
+            g,
+            track_x,
+            track_y,
+            fill_w.max(track_h),
+            track_h,
+            [4.0; 4],
+            a(if muted { C_DIM } else { C_ACCENT }),
+            a(if muted { C_MUTED } else { C_ACCENT2 }),
+            false,
+        );
+    }
+    let knob_x = track_x + fill_w;
+    fill_ellipse(g, knob_x, track_y + track_h / 2.0, 7.0, 7.0, a(if muted { 0xFFA1A1A6 } else { 0xFFFFFFFF }));
+
+    let pct = format!("{}%", (v * 100.0).round() as i32);
+    draw_text(g, &pct, track_x + track_w + 10.0, 145.0, 44.0, 22.0, 12.5, true, a(C_TEXT), StringAlignmentFar);
+
+    // ---------- device card ----------
+    fill_rr(g, card_x, 186.0, card_w, 90.0, [20.0; 4], a(C_CARD));
+    let col1 = 36.0;
+    let col2 = 196.0;
+    let val_w = col2 - col1 - 10.0;
+    let right_w = w - 36.0 - col2;
+    draw_text(g, "ADDRESS", col1, 196.0, val_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    let address = st.current().and_then(|d| d.address.clone()).unwrap_or_else(|| "—".to_string());
+    draw_text(g, &address, col1, 208.0, val_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
+    draw_text(g, "PROFILES", col2, 196.0, right_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    let profiles = st.current().map(|d| d.profiles.join(" · ")).unwrap_or_else(|| "—".to_string());
+    draw_text(g, &profiles, col2, 208.0, right_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
+
+    draw_text(g, "STATUS", col1, 235.0, val_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, if connected { "Connected" } else { "Waiting" }, col1, 247.0, val_w, 18.0, 12.0, true, a(if connected { C_TEXT } else { C_MUTED }), StringAlignmentNear);
+    draw_text(g, "OUTPUT", col2, 235.0, right_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    let output = if !st.audio_ok { "No audio endpoint" } else if st.muted { "Muted" } else { "System audio" };
+    draw_text(g, output, col2, 247.0, right_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
+
+    // ---------- product / device details strip ----------
+    fill_rr(g, card_x, 284.0, card_w, 56.0, [18.0; 4], a(C_CARD));
+    let inner = card_w - 32.0;
+    let (overline, line1, line2): (&str, String, &str) = if !connected {
+        ("DEVICE DETAILS", "Pair a Bluetooth speaker to get started".to_string(), "")
+    } else if is_speaker {
+        (
+            "GREATNICE GTS-1468  ·  PRODUCT DETAILS",
+            "BT 5.0  ·  5W  ·  2″ driver  ·  10m range".to_string(),
+            "RGB LED  ·  800mAh  ·  TF card ≤ 32GB",
+        )
+    } else {
+        ("DEVICE DETAILS", format!("{}  ·  media controls available", name), "")
+    };
+    draw_text(g, overline, 32.0, 290.0, inner, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, &line1, 32.0, 302.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
+    if !line2.is_empty() {
+        draw_text(g, line2, 32.0, 318.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
+    }
+
+    // ---------- footer ----------
+    let chips: [(i32, f32, f32, &str); 4] = [
+        (HIT_SOUND, 16.0, 72.0, "Sound"),
+        (HIT_BT, 96.0, 94.0, "Bluetooth"),
+        (HIT_REFRESH, 198.0, 80.0, "Refresh"),
+        (HIT_EXIT, w - 16.0 - 58.0, 58.0, "Exit"),
+    ];
+    for (id, x, cw, label) in chips {
+        let active = hover == id;
+        fill_rr(g, x, 350.0, cw, 34.0, [17.0; 4], a(if active { C_CARD3 } else { C_CARD }));
+        let color = if id == HIT_EXIT && active { C_RED } else if active { C_TEXT } else { 0xFFD1D1D6 };
+        draw_text(g, label, x, 350.0, cw, 34.0, 12.0, true, a(color), StringAlignmentCenter);
+    }
+}
+// ---------- layered surface ----------
+
+struct Layer {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+impl Layer {
+    unsafe fn new(w: i32, h: i32) -> Option<Layer> {
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.0.is_null() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = match CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            std::result::Result::Ok(b) => b,
+            Err(_) => {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+        };
+        let old = SelectObject(dc, bmp);
+        Some(Layer { dc, bmp, old, bits, w, h })
+    }
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+fn dpi_scale() -> f32 {
+    unsafe { (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 4.0) }
+}
+
+fn work_area() -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        rc = RECT {
+            left: 0,
+            top: 0,
+            right: unsafe { GetSystemMetrics(SYSTEM_METRICS_INDEX(0)) },
+            bottom: unsafe { GetSystemMetrics(SYSTEM_METRICS_INDEX(1)) },
+        };
+    }
+    rc
+}
+
+/// Global UI scale = DPI scale x responsive zoom.
+/// The notch fills the same share of the screen on small / low-resolution
+/// displays (e.g. 1366x768) and stays at 100% on 1080p and larger screens.
+fn scale() -> f32 {
+    let dpi = dpi_scale();
+    let rc = work_area();
+    let logical_w = rc.right - rc.left;
+    let logical_h = rc.bottom - rc.top;
+    let fx = logical_w as f32 / (1700.0 * dpi);
+    let fy = logical_h as f32 / (1040.0 * dpi);
+    let zoom = fx.min(fy).clamp(0.78, 1.0);
+    dpi * zoom
+}
+
+fn render(hwnd: HWND) {
+    STATE.with(|slot| {
+        let slot = slot.borrow();
+        let Some(st) = slot.as_ref() else { return };
+        let s = scale();
+        let e = smooth(st.anim);
+        let w_design = lerp(W_COMPACT, W_EXPANDED, e);
+        let h_design = lerp(H_COMPACT, H_EXPANDED, e);
+        let pw = (w_design * s).round().max(1.0) as i32;
+        let ph = (h_design * s).round().max(1.0) as i32;
+
+        SURF.with(|surf| {
+            let mut surf = surf.borrow_mut();
+            if surf.as_ref().map(|l| l.w != pw || l.h != ph).unwrap_or(true) {
+                *surf = unsafe { Layer::new(pw, ph) };
+            }
+            let Some(layer) = surf.as_ref() else { return };
+            unsafe {
+                // clear to fully transparent
+                std::ptr::write_bytes(layer.bits as *mut u8, 0, (pw * ph * 4) as usize);
+
+                let mut g: *mut GpGraphics = std::ptr::null_mut();
+                if GdipCreateFromHDC(layer.dc, &mut g) != F_OK {
+                    return;
+                }
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+                GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+                GdipScaleWorldTransform(g, s, s, MatrixOrderPrepend);
+
+                paint(g, st, w_design, h_design);
+                GdipDeleteGraphics(g);
+
+                let wa = work_area();
+                let pt_dst = POINT { x: wa.left + ((wa.right - wa.left) - pw) / 2, y: wa.top };
+                let size = SIZE { cx: pw, cy: ph };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    HDC::default(),
+                    Some(&pt_dst),
+                    Some(&size),
+                    layer.dc,
+                    Some(&pt_src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            }
+        });
+    });
+}
+
+// ---------- tray ----------
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let module = GetModuleHandleW(None).unwrap_or_default();
+    let instance = HINSTANCE::from(module);
+    let icon = LoadIconW(instance, windows::core::PCWSTR(1 as *const u16))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default();
+    let mut tip = [0u16; 128];
+    for (i, c) in "Bluetooth Island".encode_utf16().take(127).enumerate() {
+        tip[i] = c;
+    }
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        szTip: tip,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_ADD, &data);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+}
+
+// ---------- helpers ----------
+
+fn point_in(pt: POINT, rc: RECT) -> bool {
+    pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom
+}
+
+fn cursor_pos() -> POINT {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+fn cursor_design(hwnd: HWND) -> Option<(f32, f32)> {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rc);
+    }
+    let pt = cursor_pos();
+    if !point_in(pt, rc) {
+        return None;
+    }
+    let s = scale();
+    Some(((pt.x - rc.left) as f32 / s, (pt.y - rc.top) as f32 / s))
+}
+
+// ---------- window procedure ----------
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            add_tray_icon(hwnd);
+            let _ = SetTimer(hwnd, TIMER_POLL, 150, None);
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let event = (lparam.0 & 0xffff) as u32;
+            match event {
+                WM_LBUTTONUP => STATE.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.visible = !st.visible;
+                        let _ = ShowWindow(hwnd, if st.visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    }
+                }),
+                WM_RBUTTONUP => {
+                    let menu = CreatePopupMenu().unwrap_or_default();
+                    let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE, w!("Show / Hide Island"));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
+                    let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wparam.0 {
+                IDM_TOGGLE => STATE.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        st.visible = !st.visible;
+                        let _ = ShowWindow(hwnd, if st.visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    }
+                }),
+                IDM_EXIT => {
+                    remove_tray_icon(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_POLL => {
+                    let mut need_render = false;
+                    let pt = cursor_pos();
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    let inside_now = point_in(pt, rc);
+                    let d = cursor_design(hwnd);
+                    let new_hover = match d {
+                        Some((x, y)) => hit_test(x, y),
+                        None => -1,
+                    };
+                    let (new_target, start_anim) = STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let Some(st) = slot.as_mut() else { return (0.0, false) };
+                        if st.hover_item != new_hover {
+                            st.hover_item = new_hover;
+                            need_render = true;
+                        }
+                        if inside_now {
+                            st.leave_since = None;
+                            if st.target < 1.0 {
+                                st.target = 1.0;
+                                return (1.0, true);
+                            }
+                        } else if st.target > 0.0 {
+                            match st.leave_since {
+                                Some(t) if t.elapsed() > Duration::from_millis(140) => {
+                                    st.target = 0.0;
+                                    st.dragging_volume = false;
+                                    st.hover_item = -1;
+                                    st.leave_since = None;
+                                    return (0.0, true);
+                                }
+                                Some(_) => {}
+                                None => st.leave_since = Some(Instant::now()),
+                            }
+                        }
+                        (st.target, false)
+                    });
+                    let _ = new_target;
+                    if start_anim {
+                        let _ = SetTimer(hwnd, TIMER_ANIM, 12, None);
+                    }
+
+                    // refresh device / audio state
+                    let mut changed = false;
+                    STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let Some(st) = slot.as_mut() else { return };
+                        st.ticks = st.ticks.wrapping_add(1);
+                        if st.ticks % 8 == 0 {
+                            let devices = discover();
+                            if devices.len() != st.devices.len()
+                                || devices.iter().zip(st.devices.iter()).any(|(a, b)| a.name != b.name || a.address != b.address || a.profiles != b.profiles)
+                            {
+                                st.devices = devices;
+                                changed = true;
+                            }
+                        }
+                        match read_audio() {
+                            Some((v, m)) => {
+                                if !st.dragging_volume && (v - st.volume).abs() > 0.004 {
+                                    st.volume = v;
+                                    changed = true;
+                                }
+                                if st.muted != m {
+                                    st.muted = m;
+                                    changed = true;
+                                }
+                                if !st.audio_ok {
+                                    st.audio_ok = true;
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if st.audio_ok {
+                                    st.audio_ok = false;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                    if need_render || changed {
+                        render(hwnd);
+                    }
+                }
+                TIMER_ANIM => {
+                    let mut done = false;
+                    STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let Some(st) = slot.as_mut() else { return };
+                        let diff = st.target - st.anim;
+                        if diff.abs() < 0.004 {
+                            st.anim = st.target;
+                            done = true;
+                        } else {
+                            st.anim += diff * 0.36;
+                        }
+                    });
+                    render(hwnd);
+                    if done {
+                        let _ = KillTimer(hwnd, TIMER_ANIM);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let s = scale();
+            let dx = x as f32 / s;
+            let _dy = y as f32 / s;
+            let mut changed = false;
+            STATE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let Some(st) = slot.as_mut() else { return };
+                if st.dragging_volume && st.anim > 0.5 {
+                    let track_x = 60.0;
+                    let track_w = 218.0;
+                    let v = ((dx - track_x) / track_w).clamp(0.0, 1.0);
+                    if (v - st.volume).abs() > 0.002 {
+                        st.volume = v;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                STATE.with(|slot| {
+                    if let Some(st) = slot.borrow().as_ref() {
+                        let v = st.volume;
+                        write_volume(v);
+                    }
+                });
+                render(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let s = scale();
+            let (dx, dy) = (x as f32 / s, y as f32 / s);
+            let id = STATE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let Some(st) = slot.as_mut() else { return -1 };
+                if st.anim < 0.5 {
+                    return -1;
+                }
+                let id = hit_test(dx, dy);
+                if id == HIT_TRACK {
+                    st.dragging_volume = true;
+                    st.volume = ((dx - 60.0) / 218.0).clamp(0.0, 1.0);
+                    return id;
+                }
+                id
+            });
+            if id == HIT_TRACK {
+                STATE.with(|slot| {
+                    if let Some(st) = slot.borrow().as_ref() {
+                        let v = st.volume;
+                        write_volume(v);
+                    }
+                });
+                render(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (dx, dy, was_drag) = {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                let s = scale();
+                let mut was_drag = false;
+                STATE.with(|slot| {
+                    if let Some(st) = slot.borrow_mut().as_mut() {
+                        was_drag = st.dragging_volume;
+                        st.dragging_volume = false;
+                    }
+                });
+                (x as f32 / s, y as f32 / s, was_drag)
+            };
+            if was_drag {
+                render(hwnd);
+                return LRESULT(0);
+            }
+            let id = hit_test(dx, dy);
+            // ignore clicks while compact (hover already expands)
+            let expanded_enough = STATE.with(|slot| slot.borrow().as_ref().map(|s| s.anim > 0.5).unwrap_or(false));
+            if !expanded_enough {
+                return LRESULT(0);
+            }
+            match id {
+                HIT_PREV => send_key(VK_MEDIA_PREV_TRACK.0),
+                HIT_PLAY => send_key(VK_MEDIA_PLAY_PAUSE.0),
+                HIT_NEXT => send_key(VK_MEDIA_NEXT_TRACK.0),
+                HIT_MUTE => {
+                    let new_mute = STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        if let Some(st) = slot.as_mut() {
+                            st.muted = !st.muted;
+                            st.muted
+                        } else {
+                            false
+                        }
+                    });
+                    toggle_mute(new_mute);
+                    render(hwnd);
+                }
+                HIT_SOUND => {
+                    let _ = std::process::Command::new("cmd").args(["/C", "start", "ms-settings:sound"]).spawn();
+                }
+                HIT_BT => {
+                    let _ = std::process::Command::new("cmd").args(["/C", "start", "ms-settings:bluetooth"]).spawn();
+                }
+                HIT_REFRESH => {
+                    STATE.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.devices = discover();
+                        }
+                    });
+                    render(hwnd);
+                }
+                HIT_EXIT | HIT_CLOSE => {
+                    remove_tray_icon(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            // let the user drag the notch anywhere from the compact bar
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_POLL);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let mut token: usize = 0;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) != F_OK {
+            return;
+        }
+        FONTS.with(|f| f.borrow_mut().init());
+
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let instance = HINSTANCE::from(module);
+        let class_name = w!("BluetoothIslandGdiplus");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance,
+            hIcon: LoadIconW(instance, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hIconSm: LoadIconW(instance, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            lpszClassName: class_name,
+            hbrBackground: HBRUSH::default(),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return;
+        }
+
+        let s = scale();
+        let pw = (W_COMPACT * s).round() as i32;
+        let ph = (H_COMPACT * s).round() as i32;
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            class_name,
+            w!("Bluetooth Island"),
+            WS_POPUP,
+            { let wa = work_area(); wa.left + ((wa.right - wa.left) - pw) / 2 },
+            { work_area().top },
+            pw,
+            ph,
+            None,
+            None,
+            instance,
+            None,
+        ) {
+            std::result::Result::Ok(h) => h,
+            Err(_) => return,
+        };
+
+        let (volume, muted) = read_audio().map(|(v, m)| (v, m)).unwrap_or((0.5, false));
+        STATE.with(|slot| {
+            *slot.borrow_mut() = Some(State {
+                anim: 0.0,
+                target: 0.0,
+                hover_item: -1,
+                dragging_volume: false,
+                devices: discover(),
+                volume,
+                muted,
+                audio_ok: read_audio().is_some(),
+                ticks: 0,
+                leave_since: None,
+                visible: true,
+            });
+        });
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        render(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = GdipDeleteFontFamily(FONTS.with(|f| f.borrow().ui));
+        let _ = GdipDeleteFontFamily(FONTS.with(|f| f.borrow().icons));
+    }
+}

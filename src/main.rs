@@ -398,6 +398,20 @@ fn discover() -> Vec<Device> {
     });
     devices
 }
+/// Opens a Windows Settings page directly through the shell (no console window).
+fn open_settings(page: &str) {
+    let wide: Vec<u16> = page.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
 // ---------- media keys ----------
 
 fn send_key(key: u16) {
@@ -1312,12 +1326,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     toggle_mute(new_mute);
                     render(hwnd);
                 }
-                HIT_SOUND => {
-                    let _ = std::process::Command::new("cmd").args(["/C", "start", "ms-settings:sound"]).spawn();
-                }
-                HIT_BT => {
-                    let _ = std::process::Command::new("cmd").args(["/C", "start", "ms-settings:bluetooth"]).spawn();
-                }
+                HIT_SOUND => open_settings("ms-settings:sound"),
+                HIT_BT => open_settings("ms-settings:bluetooth"),
                 HIT_REFRESH => {
                     STATE.with(|slot| {
                         if let Some(st) = slot.borrow_mut().as_mut() {

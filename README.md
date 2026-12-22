@@ -27,9 +27,9 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 
 ## Screenshots
 
-| Collapsed notch (24 × 12 px, shown 4× zoomed) | Expanded panel on hover |
-| :---: | :---: |
-| ![Collapsed notch](assets/screenshot-notch.png) | ![Expanded panel](assets/screenshot-panel.png) |
+| Collapsed notch (24 × 12 px, shown 4× zoomed) | Expanded panel on hover (dark) | Expanded panel on hover (light) |
+| :---: | :---: | :---: |
+| ![Collapsed notch](assets/screenshot-notch.png) | ![Expanded panel, dark](assets/screenshot-panel.png) | ![Expanded panel, light](assets/screenshot-panel-light.png) |
 
 ---
 
@@ -38,6 +38,8 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 | | |
 | --- | --- |
 | **Shows only when connected** | The notch is visible only while a Bluetooth device is actually connected (checked through the Windows Bluetooth stack). Turn the device off and it disappears; turn it on and it comes back automatically. |
+| **Follows the Windows theme** | Adapts live to Windows light/dark mode (title bars / app theme) and uses your Windows accent colour for the play button, volume bar, icons and toggles. Changes apply instantly without restarting. |
+| **Crisp native typography** | Uses Segoe UI with larger, clearer text sizes so every label and value stays readable. |
 | **Autostart option** | *Start with Windows* toggle in the panel (and in the tray menu) registers the app in `HKCU\...\Run` — no Task Scheduler or shortcut needed. |
 | **Minimal collapsed notch** | 24 × 12 px capsule at the top-center of the screen with only a live status dot — green when a paired device is connected, grey otherwise. |
 | **Big on hover** | Expands to a readable 360 × 440 panel (DPI-aware, auto-zooms on small screens) with a fast spring animation and collapses quickly when the cursor leaves. |

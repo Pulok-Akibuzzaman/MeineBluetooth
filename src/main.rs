@@ -42,18 +42,6 @@ const H_COMPACT: f32 = 12.0;
 const W_EXPANDED: f32 = 360.0;
 const H_EXPANDED: f32 = 440.0;
 
-const C_PANEL: u32 = 0xFF0A0A0C;
-const C_CARD: u32 = 0xFF17171A;
-const C_CARD2: u32 = 0xFF232327;
-const C_CARD3: u32 = 0xFF2E2E33;
-const C_TEXT: u32 = 0xFFF5F5F7;
-const C_MUTED: u32 = 0xFF8E8E93;
-const C_DIM: u32 = 0xFF636366;
-const C_ACCENT: u32 = 0xFF4C8DFF;
-const C_ACCENT2: u32 = 0xFF7FB0FF;
-const C_GREEN: u32 = 0xFF32D74B;
-const C_RED: u32 = 0xFFFF5A5F;
-
 const HIT_PREV: i32 = 1;
 const HIT_PLAY: i32 = 2;
 const HIT_NEXT: i32 = 3;
@@ -187,6 +175,8 @@ struct State {
     visible: bool,
     bt_linked: bool,
     autostart: bool,
+    theme_light: bool,
+    accent: u32,
     playing: bool,
     play_sync: u8,
 }
@@ -256,7 +246,7 @@ impl FontCache {
             return;
         }
         let mut family = std::ptr::null_mut();
-        for name in [w!("Segoe UI Variable Display"), w!("Segoe UI")] {
+        for name in [w!("Segoe UI"), w!("Segoe UI Variable Text"), w!("Arial")] {
             if GdipCreateFontFamilyFromName(name, std::ptr::null_mut(), &mut family) == Status(0) {
                 break;
             }
@@ -730,7 +720,115 @@ unsafe fn measure(g: *mut GpGraphics, text: &str, size: f32, bold: bool, icons: 
     }
 }
 
+// ---------- theme ----------
+
+/// Colour palette derived from the Windows light/dark setting and accent colour.
+#[derive(Clone, Copy)]
+struct Palette {
+    panel: u32,
+    panel_top: u32,
+    card: u32,
+    card2: u32,
+    card3: u32,
+    text: u32,
+    text2: u32,
+    text_soft: u32,
+    muted: u32,
+    dim: u32,
+    accent: u32,
+    accent2: u32,
+    on_accent: u32,
+    green: u32,
+    red: u32,
+    border: u32,
+    knob: u32,
+    knob_dim: u32,
+}
+
+/// True when Windows is set to the light app theme.
+fn theme_light() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .map(|v| v != 0)
+        .unwrap_or(false)
+}
+
+/// Windows accent colour (stored as 0xAABBGGRR in the DWM key).
+fn theme_accent() -> Option<u32> {
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\DWM")
+        .ok()?;
+    let v: u32 = key.get_value("AccentColor").ok()?;
+    if (v >> 24) == 0 {
+        return None;
+    }
+    let r = v & 0xFF;
+    let g = (v >> 8) & 0xFF;
+    let b = (v >> 16) & 0xFF;
+    Some(0xFF00_0000 | (r << 16) | (g << 8) | b)
+}
+
+/// Blends a colour towards white (t = 0..1).
+fn lighten(c: u32, t: f32) -> u32 {
+    let mix = |ch: u32| -> u32 {
+        let v = ch as f32 + (255.0 - ch as f32) * t;
+        v.round().clamp(0.0, 255.0) as u32
+    };
+    let r = mix((c >> 16) & 0xFF);
+    let g = mix((c >> 8) & 0xFF);
+    let b = mix(c & 0xFF);
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn palette() -> Palette {
+    let accent = theme_accent().unwrap_or(0xFF4C8DFF);
+    if theme_light() {
+        Palette {
+            panel: 0xFFF2F2F6,
+            panel_top: 0xFFFCFCFE,
+            card: 0xFFFFFFFF,
+            card2: 0xFFE8E8EE,
+            card3: 0xFFD6D6E0,
+            text: 0xFF141418,
+            text2: 0xFF3C3C45,
+            text_soft: 0xFF26262D,
+            muted: 0xFF6B6B76,
+            dim: 0xFF8A8A96,
+            accent,
+            accent2: lighten(accent, 0.22),
+            on_accent: 0xFFFFFFFF,
+            green: 0xFF1DA83C,
+            red: 0xFFD93036,
+            border: 0x22000000,
+            knob: 0xFFFFFFFF,
+            knob_dim: 0xFF9A9AA6,
+        }
+    } else {
+        Palette {
+            panel: 0xFF0A0A0C,
+            panel_top: 0xFF101014,
+            card: 0xFF17171A,
+            card2: 0xFF232327,
+            card3: 0xFF2E2E33,
+            text: 0xFFF5F5F7,
+            text2: 0xFFD1D1D6,
+            text_soft: 0xFFE4E4E9,
+            muted: 0xFF8E8E93,
+            dim: 0xFF636366,
+            accent,
+            accent2: lighten(accent, 0.30),
+            on_accent: 0xFF0A0A0C,
+            green: 0xFF32D74B,
+            red: 0xFFFF5A5F,
+            border: 0x1FFFFFFF,
+            knob: 0xFFFFFFFF,
+            knob_dim: 0xFFA1A1A6,
+        }
+    }
+}
 unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
+    let pal = palette();
     let e = smooth(st.anim);
 
     // panel: flush with the top edge, rounded bottom corners (phone-notch silhouette)
@@ -740,11 +838,11 @@ unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
         let p1 = PointF { X: 0.0, Y: 0.0 };
         let p2 = PointF { X: 0.0, Y: h };
         let mut b: *mut GpLineGradient = std::ptr::null_mut();
-        if GdipCreateLineBrush(&p1, &p2, 0xFFFFFFFFu32 & 0xFF101014, 0xFF07070A, WrapMode(0), &mut b) == F_OK {
+        if GdipCreateLineBrush(&p1, &p2, pal.panel_top, pal.panel, WrapMode(0), &mut b) == F_OK {
             GdipFillPath(g, b as *mut GpBrush, shape);
             GdipDeleteBrush(b as *mut GpBrush);
         } else {
-            fill_path(g, shape, C_PANEL);
+            fill_path(g, shape, pal.panel);
         }
     }
     let comp_alpha = (1.0 - e * 1.5).clamp(0.0, 1.0);
@@ -757,7 +855,7 @@ unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
     }
     if !shape.is_null() {
         let mut pen: *mut GpPen = std::ptr::null_mut();
-        if GdipCreatePen1(0x1FFFFFFF, 1.0, UnitPixel, &mut pen) == F_OK {
+        if GdipCreatePen1(pal.border, 1.0, UnitPixel, &mut pen) == F_OK {
             GdipDrawPath(g, pen, shape);
             GdipDeletePen(pen);
         }
@@ -766,6 +864,7 @@ unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
 }
 
 unsafe fn paint_compact(g: *mut GpGraphics, _st: &State, w: f32, h: f32, alpha: f32) {
+    let pal = palette();
     // Tiny capsule: just a live status dot, no icon or text.
     let connected = _st.connected();
     let cx = w / 2.0;
@@ -773,12 +872,13 @@ unsafe fn paint_compact(g: *mut GpGraphics, _st: &State, w: f32, h: f32, alpha: 
     let dot_r = 2.1;
     if connected {
         fill_ellipse(g, cx, cy, dot_r + 1.3, dot_r + 1.3, color_with_alpha(0x3332D74B, alpha));
-        fill_ellipse(g, cx, cy, dot_r, dot_r, color_with_alpha(C_GREEN, alpha));
+        fill_ellipse(g, cx, cy, dot_r, dot_r, color_with_alpha(pal.green, alpha));
     } else {
-        fill_ellipse(g, cx, cy, dot_r - 0.4, dot_r - 0.4, color_with_alpha(C_DIM, alpha));
+        fill_ellipse(g, cx, cy, dot_r - 0.4, dot_r - 0.4, color_with_alpha(pal.dim, alpha));
     }
 }
 unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha: f32) {
+    let pal = palette();
     let w = w.max(W_EXPANDED);
     let a = |c: u32| color_with_alpha(c, alpha);
     let hover = st.hover_item;
@@ -797,22 +897,22 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     };
 
     // ---------- header ----------
-    fill_rr(g, 16.0, 12.0, 40.0, 40.0, [12.0; 4], a(C_CARD2));
-    draw_icon(g, 0xE702, 36.0, 31.5, 20.0, a(if connected { C_ACCENT } else { C_MUTED }));
-    draw_text(g, name, 68.0, 8.0, w - 68.0 - 58.0, 26.0, 18.0, true, a(C_TEXT), StringAlignmentNear);
-    draw_text(g, &subtitle, 68.0, 35.0, w - 68.0 - 58.0, 18.0, 12.0, false, a(C_MUTED), StringAlignmentNear);
+    fill_rr(g, 16.0, 12.0, 40.0, 40.0, [12.0; 4], a(pal.card2));
+    draw_icon(g, 0xE702, 36.0, 31.5, 20.0, a(if connected { pal.accent } else { pal.muted }));
+    draw_text(g, name, 68.0, 8.0, w - 68.0 - 58.0, 26.0, 19.5, true, a(pal.text), StringAlignmentNear);
+    draw_text(g, &subtitle, 68.0, 35.0, w - 68.0 - 58.0, 18.0, 12.5, false, a(pal.muted), StringAlignmentNear);
 
-    fill_rr(g, w - 82.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_HIDE { C_CARD3 } else { C_CARD }));
-    draw_icon(g, 0xE921, w - 67.0, 31.0, 11.0, a(if hover == HIT_HIDE { C_TEXT } else { C_MUTED }));
+    fill_rr(g, w - 82.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_HIDE { pal.card3 } else { pal.card }));
+    draw_icon(g, 0xE921, w - 67.0, 31.0, 11.0, a(if hover == HIT_HIDE { pal.text } else { pal.muted }));
 
-    fill_rr(g, w - 46.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_CLOSE { C_CARD3 } else { C_CARD }));
-    draw_icon(g, 0xE711, w - 31.0, 31.0, 12.0, a(if hover == HIT_CLOSE { C_TEXT } else { C_MUTED }));
+    fill_rr(g, w - 46.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_CLOSE { pal.card3 } else { pal.card }));
+    draw_icon(g, 0xE711, w - 31.0, 31.0, 12.0, a(if hover == HIT_CLOSE { pal.text } else { pal.muted }));
 
     // ---------- playback ----------
-    draw_text(g, "PLAYBACK", 16.0, 61.0, 120.0, 13.0, 9.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, "PLAYBACK", 16.0, 60.0, 120.0, 14.0, 10.0, true, a(pal.muted), StringAlignmentNear);
     let card_x = 16.0;
     let card_w = w - 32.0;
-    fill_rr(g, card_x, 80.0, card_w, 98.0, [20.0; 4], a(C_CARD));
+    fill_rr(g, card_x, 80.0, card_w, 98.0, [20.0; 4], a(pal.card));
 
     let cy = 114.0;
     let total = 38.0 + 14.0 + 46.0 + 14.0 + 38.0;
@@ -821,27 +921,27 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     let x3 = x2 + 46.0 + 14.0;
 
     // previous / next
-    fill_ellipse(g, x1 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_PREV { C_CARD3 } else { C_CARD2 }));
-    draw_icon(g, 0xE892, x1 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_PREV { C_TEXT } else { 0xFFD1D1D6 }));
-    fill_ellipse(g, x3 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_NEXT { C_CARD3 } else { C_CARD2 }));
-    draw_icon(g, 0xE893, x3 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_NEXT { C_TEXT } else { 0xFFD1D1D6 }));
+    fill_ellipse(g, x1 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_PREV { pal.card3 } else { pal.card2 }));
+    draw_icon(g, 0xE892, x1 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_PREV { pal.text } else { pal.text2 }));
+    fill_ellipse(g, x3 + 19.0, cy, 19.0, 19.0, a(if hover == HIT_NEXT { pal.card3 } else { pal.card2 }));
+    draw_icon(g, 0xE893, x3 + 19.0, cy - 0.5, 13.0, a(if hover == HIT_NEXT { pal.text } else { pal.text2 }));
 
     // play
     let play_cx = x2 + 23.0;
-    fill_ellipse(g, play_cx, cy, 23.0, 23.0, a(if hover == HIT_PLAY { C_ACCENT2 } else { C_ACCENT }));
+    fill_ellipse(g, play_cx, cy, 23.0, 23.0, a(if hover == HIT_PLAY { pal.accent2 } else { pal.accent }));
     let (play_glyph, play_dx, play_size) = if st.playing { (0xE769, 0.0, 13.0) } else { (0xE768, 1.5, 14.5) };
-    draw_icon(g, play_glyph, play_cx + play_dx, cy - 0.5, play_size, a(0xFF0A0A0C));
+    draw_icon(g, play_glyph, play_cx + play_dx, cy - 0.5, play_size, a(pal.on_accent));
 
     // volume row
     let muted = st.muted;
-    let vol_icon_color = if muted { C_DIM } else if hover == HIT_MUTE { C_TEXT } else { C_MUTED };
+    let vol_icon_color = if muted { pal.dim } else if hover == HIT_MUTE { pal.text } else { pal.muted };
     draw_icon(g, if muted { 0xE74F } else { 0xE767 }, 42.0, 156.0, 15.0, a(vol_icon_color));
 
     let track_x = 60.0;
     let track_w = 218.0;
     let track_y = 152.0;
     let track_h = 8.0;
-    fill_rr(g, track_x, track_y, track_w, track_h, [4.0; 4], a(C_CARD2));
+    fill_rr(g, track_x, track_y, track_w, track_h, [4.0; 4], a(pal.card2));
     let v = if st.audio_ok { st.volume } else { 0.0 };
     let fill_w = track_w * v;
     if fill_w > 0.5 {
@@ -852,38 +952,38 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
             fill_w.max(track_h),
             track_h,
             [4.0; 4],
-            a(if muted { C_DIM } else { C_ACCENT }),
-            a(if muted { C_MUTED } else { C_ACCENT2 }),
+            a(if muted { pal.dim } else { pal.accent }),
+            a(if muted { pal.muted } else { pal.accent2 }),
             false,
         );
     }
     let knob_x = track_x + fill_w;
-    fill_ellipse(g, knob_x, track_y + track_h / 2.0, 7.0, 7.0, a(if muted { 0xFFA1A1A6 } else { 0xFFFFFFFF }));
+    fill_ellipse(g, knob_x, track_y + track_h / 2.0, 7.0, 7.0, a(if muted { pal.knob_dim } else { pal.knob }));
 
     let pct = format!("{}%", (v * 100.0).round() as i32);
-    draw_text(g, &pct, track_x + track_w + 10.0, 145.0, 44.0, 22.0, 12.5, true, a(C_TEXT), StringAlignmentFar);
+    draw_text(g, &pct, track_x + track_w + 10.0, 144.0, 44.0, 24.0, 13.0, true, a(pal.text), StringAlignmentFar);
 
     // ---------- device card ----------
-    fill_rr(g, card_x, 186.0, card_w, 90.0, [20.0; 4], a(C_CARD));
+    fill_rr(g, card_x, 186.0, card_w, 90.0, [20.0; 4], a(pal.card));
     let col1 = 36.0;
     let col2 = 196.0;
     let val_w = col2 - col1 - 10.0;
     let right_w = w - 36.0 - col2;
-    draw_text(g, "ADDRESS", col1, 196.0, val_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, "ADDRESS", col1, 196.0, val_w, 12.0, 9.5, true, a(pal.muted), StringAlignmentNear);
     let address = st.current().and_then(|d| d.address.clone()).unwrap_or_else(|| "—".to_string());
-    draw_text(g, &address, col1, 208.0, val_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
-    draw_text(g, "PROFILES", col2, 196.0, right_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, &address, col1, 208.0, val_w, 18.0, 13.0, true, a(pal.text), StringAlignmentNear);
+    draw_text(g, "PROFILES", col2, 196.0, right_w, 12.0, 9.5, true, a(pal.muted), StringAlignmentNear);
     let profiles = st.current().map(|d| d.profiles.join(" · ")).unwrap_or_else(|| "—".to_string());
-    draw_text(g, &profiles, col2, 208.0, right_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
+    draw_text(g, &profiles, col2, 208.0, right_w, 18.0, 13.0, true, a(pal.text), StringAlignmentNear);
 
-    draw_text(g, "STATUS", col1, 235.0, val_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
-    draw_text(g, if connected { "Connected" } else { "Waiting" }, col1, 247.0, val_w, 18.0, 12.0, true, a(if connected { C_TEXT } else { C_MUTED }), StringAlignmentNear);
-    draw_text(g, "OUTPUT", col2, 235.0, right_w, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
+    draw_text(g, "STATUS", col1, 235.0, val_w, 12.0, 9.5, true, a(pal.muted), StringAlignmentNear);
+    draw_text(g, if connected { "Connected" } else { "Waiting" }, col1, 247.0, val_w, 18.0, 13.0, true, a(if connected { pal.text } else { pal.muted }), StringAlignmentNear);
+    draw_text(g, "OUTPUT", col2, 235.0, right_w, 12.0, 9.5, true, a(pal.muted), StringAlignmentNear);
     let output = if !st.audio_ok { "No audio endpoint" } else if st.muted { "Muted" } else { "System audio" };
-    draw_text(g, output, col2, 247.0, right_w, 18.0, 12.0, true, a(C_TEXT), StringAlignmentNear);
+    draw_text(g, output, col2, 247.0, right_w, 18.0, 13.0, true, a(pal.text), StringAlignmentNear);
 
     // ---------- product / device details strip ----------
-    fill_rr(g, card_x, 284.0, card_w, 56.0, [18.0; 4], a(C_CARD));
+    fill_rr(g, card_x, 284.0, card_w, 56.0, [18.0; 4], a(pal.card));
     let inner = card_w - 32.0;
     // Device-specific details only for the GREATNICE GTS-1468; any other
     // paired device gets a generic card instead of wrong specs.
@@ -904,10 +1004,10 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         };
         ("DEVICE DETAILS", name.to_string(), detail.to_string())
     };
-    draw_text(g, overline, 32.0, 290.0, inner, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
-    draw_text(g, &line1, 32.0, 302.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
+    draw_text(g, overline, 32.0, 289.0, inner, 13.0, 9.5, true, a(pal.muted), StringAlignmentNear);
+    draw_text(g, &line1, 32.0, 302.0, inner, 16.0, 11.5, true, a(pal.text2), StringAlignmentNear);
     if !line2.is_empty() {
-        draw_text(g, &line2, 32.0, 318.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
+        draw_text(g, &line2, 32.0, 318.0, inner, 16.0, 11.5, true, a(pal.text2), StringAlignmentNear);
     }
 
     // ---------- footer ----------
@@ -919,9 +1019,9 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     ];
     for (id, x, cw, label) in chips {
         let active = hover == id;
-        fill_rr(g, x, 350.0, cw, 34.0, [17.0; 4], a(if active { C_CARD3 } else { C_CARD }));
-        let color = if id == HIT_EXIT && active { C_RED } else if active { C_TEXT } else { 0xFFD1D1D6 };
-        draw_text(g, label, x, 350.0, cw, 34.0, 12.0, true, a(color), StringAlignmentCenter);
+        fill_rr(g, x, 350.0, cw, 34.0, [17.0; 4], a(if active { pal.card3 } else { pal.card }));
+        let color = if id == HIT_EXIT && active { pal.red } else if active { pal.text } else { pal.text2 };
+        draw_text(g, label, x, 350.0, cw, 34.0, 12.5, true, a(color), StringAlignmentCenter);
     }
 
     // ---------- start with Windows toggle ----------
@@ -933,7 +1033,7 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         card_w,
         30.0,
         [15.0; 4],
-        a(if hover == HIT_AUTOSTART { C_CARD3 } else { C_CARD }),
+        a(if hover == HIT_AUTOSTART { pal.card3 } else { pal.card }),
     );
     draw_icon(
         g,
@@ -941,7 +1041,7 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         33.0,
         407.0,
         12.5,
-        a(if autostart_on { C_ACCENT } else { C_MUTED }),
+        a(if autostart_on { pal.accent } else { pal.muted }),
     );
     draw_text(
         g,
@@ -950,9 +1050,9 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         392.0,
         card_w - 96.0,
         30.0,
-        11.5,
+        12.5,
         true,
-        a(0xFFE4E4E9),
+        a(pal.text_soft),
         StringAlignmentNear,
     );
     let sw = 38.0;
@@ -966,10 +1066,10 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         sw,
         sh,
         [10.0; 4],
-        a(if autostart_on { C_ACCENT } else { C_CARD3 }),
+        a(if autostart_on { pal.accent } else { pal.card3 }),
     );
     let knob_x = if autostart_on { sx + sw - 10.0 } else { sx + 10.0 };
-    fill_ellipse(g, knob_x, sy + sh / 2.0, 7.5, 7.5, a(0xFFFFFFFF));
+    fill_ellipse(g, knob_x, sy + sh / 2.0, 7.5, 7.5, a(pal.knob));
 }
 // ---------- layered surface ----------
 
@@ -1370,6 +1470,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let mut slot = slot.borrow_mut();
                         let Some(st) = slot.as_mut() else { return };
                         st.ticks = st.ticks.wrapping_add(1);
+                        if st.ticks % 4 == 0 {
+                            // Follow Windows light/dark mode and accent colour live.
+                            let light = theme_light();
+                            let accent = theme_accent().unwrap_or(0xFF4C8DFF);
+                            if st.theme_light != light || st.accent != accent {
+                                st.theme_light = light;
+                                st.accent = accent;
+                                changed = true;
+                            }
+                        }
                         if st.ticks % 8 == 0 {
                             let devices = discover();
                             if devices.len() != st.devices.len()
@@ -1681,6 +1791,8 @@ fn main() {
                 visible: true,
                 bt_linked: bt_connected(),
                 autostart: autostart_enabled(),
+                theme_light: theme_light(),
+                accent: theme_accent().unwrap_or(0xFF4C8DFF),
                 playing: read_playing().unwrap_or(false),
                 play_sync: 0,
             });

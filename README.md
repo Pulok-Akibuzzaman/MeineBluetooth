@@ -12,6 +12,7 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [Download & Install](#download--install)
 - [How to Use](#how-to-use)
@@ -21,6 +22,14 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 - [Project Structure](#project-structure)
 - [Credits](#credits)
 - [License](#license)
+
+---
+
+## Screenshots
+
+| Collapsed notch (24 × 12 px, shown 4× zoomed) | Expanded panel on hover |
+| :---: | :---: |
+| ![Collapsed notch](assets/screenshot-notch.png) | ![Expanded panel](assets/screenshot-panel.png) |
 
 ---
 
@@ -157,6 +166,7 @@ cargo build --release
 ```
 src/main.rs          Entire application (Win32 window, tray, GDI+ rendering, Core Audio, SMTC)
 assets/icon.ico      Multi-size app / tray icon (embedded in the exe)
+assets/screenshot-*.png  Cropped screenshots used in this README
 icon.rc              Windows resource script
 build.rs             Embeds the icon at build time
 Cargo.toml           Dependencies, metadata and release profile

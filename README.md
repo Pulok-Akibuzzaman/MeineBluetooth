@@ -28,8 +28,10 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 
 | | |
 | --- | --- |
-| **Minimal collapsed notch** | 24 × 12 px capsule at the top-center of the screen with only a live status dot — green when a paired device is present, grey otherwise. |
-| **Big on hover** | Expands to a readable 360 × 400 panel (DPI-aware, auto-zooms on small screens) with a fast spring animation and collapses quickly when the cursor leaves. |
+| **Shows only when connected** | The notch is visible only while a Bluetooth device is actually connected (checked through the Windows Bluetooth stack). Turn the device off and it disappears; turn it on and it comes back automatically. |
+| **Autostart option** | *Start with Windows* toggle in the panel (and in the tray menu) registers the app in `HKCU\...\Run` — no Task Scheduler or shortcut needed. |
+| **Minimal collapsed notch** | 24 × 12 px capsule at the top-center of the screen with only a live status dot — green when a paired device is connected, grey otherwise. |
+| **Big on hover** | Expands to a readable 360 × 440 panel (DPI-aware, auto-zooms on small screens) with a fast spring animation and collapses quickly when the cursor leaves. |
 | **Dynamic Play / Pause** | The center button shows ⏸ while media is playing and ▶ when paused, synced with the active Windows media session (SMTC). |
 | **Media keys** | Previous / Play-Pause / Next send standard AVRCP keys, so they also work with TF-card, FM radio and USB playback. |
 | **Real system volume** | Volume slider and mute toggle drive Windows Core Audio directly. |
@@ -66,7 +68,10 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 | **Hover** the small notch at the top-center | Opens the full control panel |
 | Move the cursor **away** | Panel collapses back to the tiny notch |
 | **Left-click** the tray icon | Show / hide the island |
-| **Right-click** the tray icon | Menu: *Show / Hide Island*, *Exit* |
+| **Right-click** the tray icon | Menu: *Show / Hide Island*, *Start with Windows*, *Exit* |
+
+> The island hides itself automatically when no Bluetooth device is connected and reappears
+> as soon as one connects. The tray icon stays available so you can always reach the app.
 
 ### Panel controls
 
@@ -80,6 +85,7 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 | **Sound** | Opens Windows Sound settings |
 | **Bluetooth** | Opens Windows Bluetooth settings |
 | **Refresh** | Re-scans paired Bluetooth devices |
+| **Start with Windows** (toggle) | Turns autostart on/off (writes/removes the `BluetoothIsland` entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). Also available in the tray menu. |
 | **–** (header) | Hides the island to the notification area (tray) |
 | **Exit** / **×** | Quits the app |
 
@@ -95,7 +101,7 @@ Device discovery and every control are generic; nothing is hard-coded to one spe
 | Part | How it works |
 | --- | --- |
 | **Device discovery** | Reads Windows' paired Bluetooth devices from the registry (`HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM`), resolves the real user-facing name and MAC address, and attaches profiles (A2DP, AVRCP, HID, HFP, Serial, PAN). |
-| **Status dot** | Green when at least one paired Bluetooth device with a known profile is found, grey otherwise. |
+| **Status dot / visibility** | The notch only appears while at least one paired Bluetooth device reports a live connection (checked every ~1.2 s via the Windows Bluetooth API). Green dot = connected, grey = not connected. |
 | **Media keys** | Global Windows media keys — they control whatever media app is active, with any output device. |
 | **Play / Pause state** | Read from the active Windows media session (SMTC), independent of the device. |
 | **Volume & mute** | Master volume of the current Windows default audio output (works for any speaker or headphones). |
@@ -106,7 +112,7 @@ Device discovery and every control are generic; nothing is hard-coded to one spe
 
 | Item | Behaviour |
 | --- | --- |
-| **GREATNICE GTS-1468 product specs** | The *"BT 5.0 · 5W · 2″ driver · 10m range / RGB LED · 800mAh · TF ≤ 32GB"* strip only appears when the detected device name contains **GTS-1468** or **GREATNICE**. |
+| **GREATNICE GTS-1468 product specs** | The *"BT 5.0 · 5W · 2″ driver · 10m range / RGB LED · 800mAh · TF ≤ 32GB"* strip only appears when the device name contains **GTS-1468** / **GREATNICE**, or the address is the known unit `20:58:0C:6E:C4:0B` (its Bluetooth name is only "BT SPEAKER"). |
 | **Other A2DP devices** (headphones, soundbars, other speakers) | The panel shows a generic *Device details* card (device name + "Media keys and system volume available") instead of the GTS-1468 specs. |
 | **Non-audio devices** (mouse, keyboard, …) | Still listed with their profiles; media keys/volume remain system-wide. |
 

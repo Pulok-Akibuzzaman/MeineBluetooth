@@ -18,7 +18,7 @@ use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDev
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = 0x8001;
 const IDM_TOGGLE: usize = 1001;
 const IDM_EXIT: usize = 1002;
+const IDM_AUTOSTART: usize = 1003;
 
 const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
@@ -39,7 +40,7 @@ const TIMER_POLL: usize = 2;
 const W_COMPACT: f32 = 24.0;
 const H_COMPACT: f32 = 12.0;
 const W_EXPANDED: f32 = 360.0;
-const H_EXPANDED: f32 = 400.0;
+const H_EXPANDED: f32 = 440.0;
 
 const C_PANEL: u32 = 0xFF0A0A0C;
 const C_CARD: u32 = 0xFF17171A;
@@ -64,6 +65,104 @@ const HIT_REFRESH: i32 = 8;
 const HIT_EXIT: i32 = 9;
 const HIT_CLOSE: i32 = 10;
 const HIT_HIDE: i32 = 11;
+const HIT_AUTOSTART: i32 = 12;
+
+// ---------- Bluetooth link state ----------
+//
+// Windows exposes "is this device connected right now?" through the Bluetooth
+// API (bthprops). The registry only lists *paired* devices, so we ask the stack
+// directly and use the live connection flag.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BtAddress {
+    value: u64,
+}
+
+#[repr(C)]
+struct BtDeviceInfo {
+    dw_size: u32,
+    address: BtAddress,
+    class_of_device: u32,
+    connected: i32,
+    remembered: i32,
+    authenticated: i32,
+    last_seen: [u16; 8],
+    last_used: [u16; 8],
+    name: [u16; 248],
+}
+
+#[repr(C)]
+struct BtSearchParams {
+    dw_size: u32,
+    return_authenticated: i32,
+    return_remembered: i32,
+    return_unknown: i32,
+    return_connected: i32,
+    issue_inquiry: i32,
+    timeout_multiplier: u8,
+    radio: *mut c_void,
+}
+
+type BtFindFirst = unsafe extern "system" fn(*const BtSearchParams, *mut BtDeviceInfo) -> *mut c_void;
+type BtFindNext = unsafe extern "system" fn(*mut c_void, *mut BtDeviceInfo) -> i32;
+type BtFindClose = unsafe extern "system" fn(*mut c_void) -> i32;
+
+/// Resolves the Bluetooth helper functions from bthprops.cpl at runtime so the
+/// build does not depend on an import library (works with GNU and MSVC toolchains).
+fn bt_api() -> Option<(BtFindFirst, BtFindNext, BtFindClose)> {
+    unsafe {
+        let lib = LoadLibraryW(w!("bthprops.cpl")).ok()?;
+        let first = GetProcAddress(lib, windows::core::s!("BluetoothFindFirstDevice"))?;
+        let next = GetProcAddress(lib, windows::core::s!("BluetoothFindNextDevice"))?;
+        let close = GetProcAddress(lib, windows::core::s!("BluetoothFindDeviceClose"))?;
+        // The module stays loaded for the lifetime of the process.
+        Some((
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, BtFindFirst>(first),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, BtFindNext>(next),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, BtFindClose>(close),
+        ))
+    }
+}
+
+/// True when at least one paired Bluetooth device is currently connected.
+/// Inquiry is disabled, so this only inspects known devices and returns fast.
+fn bt_connected() -> bool {
+    let Some((find_first, find_next, find_close)) = bt_api() else {
+        return false;
+    };
+    unsafe {
+        let params = BtSearchParams {
+            dw_size: std::mem::size_of::<BtSearchParams>() as u32,
+            return_authenticated: 1,
+            return_remembered: 1,
+            return_unknown: 0,
+            return_connected: 1,
+            issue_inquiry: 0,
+            timeout_multiplier: 0,
+            radio: std::ptr::null_mut(),
+        };
+        let mut info: BtDeviceInfo = std::mem::zeroed();
+        info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+
+        let handle = find_first(&params, &mut info);
+        if handle.is_null() {
+            return false;
+        }
+        loop {
+            if info.connected != 0 {
+                let _ = find_close(handle);
+                return true;
+            }
+            info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
+            if find_next(handle, &mut info) == 0 {
+                break;
+            }
+        }
+        let _ = find_close(handle);
+        false
+    }
+}
 
 // ---------- data ----------
 
@@ -86,6 +185,8 @@ struct State {
     ticks: u32,
     leave_since: Option<Instant>,
     visible: bool,
+    bt_linked: bool,
+    autostart: bool,
     playing: bool,
     play_sync: u8,
 }
@@ -113,7 +214,7 @@ impl State {
     }
 
     fn connected(&self) -> bool {
-        !self.devices.is_empty()
+        self.bt_linked
     }
 }
 
@@ -416,6 +517,34 @@ fn open_settings(page: &str) {
         );
     }
 }
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "BluetoothIsland";
+
+/// Whether the app is registered to start with Windows (HKCU Run key).
+fn autostart_enabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN_KEY)
+        .and_then(|k| k.get_value::<String, _>(RUN_VALUE))
+        .is_ok()
+}
+
+/// Adds or removes the HKCU Run entry pointing at this executable.
+fn set_autostart(enable: bool) {
+    let std::result::Result::Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    else {
+        return;
+    };
+    if enable {
+        if let std::result::Result::Ok(exe) = std::env::current_exe() {
+            let cmd = format!("\"{}\"", exe.display());
+            let _ = key.set_value(RUN_VALUE, &cmd);
+        }
+    } else {
+        let _ = key.delete_value(RUN_VALUE);
+    }
+}
+
 // ---------- media keys ----------
 
 fn send_key(key: u16) {
@@ -446,6 +575,7 @@ fn expanded_hits() -> Vec<(i32, (f32, f32, f32, f32))> {
         (HIT_BT, (96.0, 350.0, 94.0, 34.0)),
         (HIT_REFRESH, (198.0, 350.0, 80.0, 34.0)),
         (HIT_EXIT, (w - 16.0 - 58.0, 350.0, 58.0, 34.0)),
+        (HIT_AUTOSTART, (16.0, 392.0, w - 32.0, 30.0)),
         (HIT_HIDE, (w - 82.0, 10.0, 34.0, 40.0)),
         (HIT_CLOSE, (w - 48.0, 10.0, 40.0, 40.0)),
     ]
@@ -793,6 +923,53 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
         let color = if id == HIT_EXIT && active { C_RED } else if active { C_TEXT } else { 0xFFD1D1D6 };
         draw_text(g, label, x, 350.0, cw, 34.0, 12.0, true, a(color), StringAlignmentCenter);
     }
+
+    // ---------- start with Windows toggle ----------
+    let autostart_on = st.autostart;
+    fill_rr(
+        g,
+        card_x,
+        392.0,
+        card_w,
+        30.0,
+        [15.0; 4],
+        a(if hover == HIT_AUTOSTART { C_CARD3 } else { C_CARD }),
+    );
+    draw_icon(
+        g,
+        0xE7E8,
+        33.0,
+        407.0,
+        12.5,
+        a(if autostart_on { C_ACCENT } else { C_MUTED }),
+    );
+    draw_text(
+        g,
+        "Start with Windows",
+        48.0,
+        392.0,
+        card_w - 96.0,
+        30.0,
+        11.5,
+        true,
+        a(0xFFE4E4E9),
+        StringAlignmentNear,
+    );
+    let sw = 38.0;
+    let sh = 20.0;
+    let sx = card_x + card_w - sw - 10.0;
+    let sy = 397.0;
+    fill_rr(
+        g,
+        sx,
+        sy,
+        sw,
+        sh,
+        [10.0; 4],
+        a(if autostart_on { C_ACCENT } else { C_CARD3 }),
+    );
+    let knob_x = if autostart_on { sx + sw - 10.0 } else { sx + 10.0 };
+    fill_ellipse(g, knob_x, sy + sh / 2.0, 7.5, 7.5, a(0xFFFFFFFF));
 }
 // ---------- layered surface ----------
 
@@ -1062,6 +1239,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 WM_RBUTTONUP => {
                     let menu = CreatePopupMenu().unwrap_or_default();
                     let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE, w!("Show / Hide Island"));
+                    let auto_flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(menu, auto_flags, IDM_AUTOSTART, w!("Start with Windows"));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
                     let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
                     let mut pt = POINT::default();
@@ -1082,6 +1261,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = ShowWindow(hwnd, if st.visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                     }
                 }),
+                IDM_AUTOSTART => {
+                    let now = autostart_enabled();
+                    set_autostart(!now);
+                    let on = autostart_enabled();
+                    STATE.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.autostart = on;
+                        }
+                    });
+                    render(hwnd);
+                }
                 IDM_EXIT => {
                     remove_tray_icon(hwnd);
                     let _ = DestroyWindow(hwnd);
@@ -1094,11 +1284,49 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             match wparam.0 {
                 TIMER_POLL => {
                     let mut need_render = false;
+
+                    // Bluetooth link watchdog: the island is only on screen while
+                    // a Bluetooth device is actually connected.
+                    let (linked_now, linked_before) = STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let Some(st) = slot.as_mut() else { return (true, true) };
+                        if st.ticks % 8 != 1 {
+                            return (st.bt_linked, st.bt_linked);
+                        }
+                        let now = bt_connected();
+                        let before = st.bt_linked;
+                        if now != before {
+                            st.bt_linked = now;
+                            need_render = true;
+                            if !now {
+                                st.anim = 0.0;
+                                st.target = 0.0;
+                                st.hover_item = -1;
+                                st.dragging_volume = false;
+                                st.leave_since = None;
+                            }
+                        }
+                        (now, before)
+                    });
+                    if linked_now != linked_before {
+                        if linked_now {
+                            let show = STATE.with(|slot| {
+                                slot.borrow().as_ref().map(|st| st.visible).unwrap_or(false)
+                            });
+                            if show {
+                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            }
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+
                     let pt = cursor_pos();
                     let mut rc = RECT::default();
                     let _ = GetWindowRect(hwnd, &mut rc);
-                    let inside_now = point_in(pt, rc);
-                    let d = cursor_design(hwnd);
+                    let shown = IsWindowVisible(hwnd).as_bool();
+                    let inside_now = shown && point_in(pt, rc);
+                    let d = if shown { cursor_design(hwnd) } else { None };
                     let new_hover = match d {
                         Some((x, y)) => hit_test(x, y),
                         None => -1,
@@ -1340,6 +1568,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     render(hwnd);
                 }
                 HIT_HIDE => hide_to_tray(hwnd),
+                HIT_AUTOSTART => {
+                    let now = STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        if let Some(st) = slot.as_mut() {
+                            st.autostart = !st.autostart;
+                            st.autostart
+                        } else {
+                            false
+                        }
+                    });
+                    set_autostart(now);
+                    let applied = autostart_enabled();
+                    STATE.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.autostart = applied;
+                        }
+                    });
+                    render(hwnd);
+                }
                 HIT_EXIT | HIT_CLOSE => {
                     remove_tray_icon(hwnd);
                     let _ = DestroyWindow(hwnd);
@@ -1432,12 +1679,18 @@ fn main() {
                 ticks: 0,
                 leave_since: None,
                 visible: true,
+                bt_linked: bt_connected(),
+                autostart: autostart_enabled(),
                 playing: read_playing().unwrap_or(false),
                 play_sync: 0,
             });
         });
 
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Only show the island if a Bluetooth device is connected right now.
+        let linked = STATE.with(|slot| slot.borrow().as_ref().map(|st| st.bt_linked).unwrap_or(false));
+        if linked {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         render(hwnd);
 
         let mut msg = MSG::default();

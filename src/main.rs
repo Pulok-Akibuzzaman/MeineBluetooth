@@ -36,8 +36,8 @@ const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
 
 // design-space (logical px at 96 DPI) dimensions
-const W_COMPACT: f32 = 38.0;
-const H_COMPACT: f32 = 18.0;
+const W_COMPACT: f32 = 24.0;
+const H_COMPACT: f32 = 12.0;
 const W_EXPANDED: f32 = 360.0;
 const H_EXPANDED: f32 = 400.0;
 
@@ -636,9 +636,9 @@ unsafe fn paint_compact(g: *mut GpGraphics, _st: &State, w: f32, h: f32, alpha: 
     let connected = _st.connected();
     let cx = w / 2.0;
     let cy = h / 2.0;
-    let dot_r = 2.9;
+    let dot_r = 2.1;
     if connected {
-        fill_ellipse(g, cx, cy, dot_r + 2.2, dot_r + 2.2, color_with_alpha(0x3332D74B, alpha));
+        fill_ellipse(g, cx, cy, dot_r + 1.3, dot_r + 1.3, color_with_alpha(0x3332D74B, alpha));
         fill_ellipse(g, cx, cy, dot_r, dot_r, color_with_alpha(C_GREEN, alpha));
     } else {
         fill_ellipse(g, cx, cy, dot_r - 0.4, dot_r - 0.4, color_with_alpha(C_DIM, alpha));

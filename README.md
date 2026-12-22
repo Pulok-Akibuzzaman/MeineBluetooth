@@ -13,12 +13,15 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
   slides open with a fast spring animation and collapses quickly when the cursor leaves.
 - **Media controls** — Previous / Play-Pause / Next (sends standard AVRCP media keys, so they
   also work with TF-card playback, FM radio and USB mode when the speaker is switched to them).
+  The play/pause button is **dynamic**: it shows ⏸ while media is playing and ▶ when paused,
+  synced with the active Windows media session (SMTC).
 - **System volume & mute** — real Windows Core Audio volume slider and mute toggle.
 - **Device info** — resolves the actual Bluetooth name (e.g. `BT SPEAKER`), MAC address and
   active profiles (A2DP, AVRCP, HID, HFP, Serial, PAN).
 - **Product details** for the GREATNICE GTS-1468: BT 5.0, 5 W, 2″ driver, 10 m range,
   RGB LED, 800 mAh battery, TF card ≤ 32 GB.
-- **System tray icon** with *Show / Hide Island* and *Exit*.
+- **System tray icon** with *Show / Hide Island* and *Exit*, plus an in-panel **hide button (–)**
+  that tucks the island into the notification area.
 - **Fancy app icon** embedded in the executable and used in the tray.
 - **Works for any paired Bluetooth device**; details adapt to what Windows reports.
 - **Lightweight** — about 15–20 MB RAM, low CPU, event-driven rendering.
@@ -31,6 +34,7 @@ No installation or runtime is required.
 - Hover over the tiny notch at the top-center of the screen to open the panel.
 - Move the cursor away to collapse it back.
 - Left-click the tray icon to show/hide the island; right-click for the menu (Exit).
+- The **–** button in the panel hides the island to the notification area; clicking the tray icon opens it again.
 
 ## Controls
 
@@ -42,6 +46,7 @@ No installation or runtime is required.
 | Sound | Opens Windows Sound settings |
 | Bluetooth | Opens Windows Bluetooth settings |
 | Refresh | Re-scans Bluetooth devices |
+| – (minimize) | Hides the island to the notification area (tray); click the tray icon to bring it back |
 | Exit | Quits the app |
 | × | Quits the app |
 

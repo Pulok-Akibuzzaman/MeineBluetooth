@@ -9,6 +9,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 use windows::core::w;
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
@@ -62,6 +63,7 @@ const HIT_BT: i32 = 7;
 const HIT_REFRESH: i32 = 8;
 const HIT_EXIT: i32 = 9;
 const HIT_CLOSE: i32 = 10;
+const HIT_HIDE: i32 = 11;
 
 // ---------- data ----------
 
@@ -84,6 +86,8 @@ struct State {
     ticks: u32,
     leave_since: Option<Instant>,
     visible: bool,
+    playing: bool,
+    play_sync: u8,
 }
 
 impl State {
@@ -241,6 +245,18 @@ fn toggle_mute(m: bool) {
     with_endpoint(|ep| unsafe {
         let _ = ep.SetMute(m, std::ptr::null());
     });
+}
+/// Current playback state of the active Windows media session (SMTC).
+/// Returns None when no media session is available.
+fn read_playing() -> Option<bool> {
+    unsafe {
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+        let mgr = op.get().ok()?;
+        let session = mgr.GetCurrentSession().ok()?;
+        let info = session.GetPlaybackInfo().ok()?;
+        let status = info.PlaybackStatus().ok()?;
+        Some(status == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+    }
 }
 // ---------- device discovery ----------
 
@@ -412,6 +428,7 @@ fn expanded_hits() -> Vec<(i32, (f32, f32, f32, f32))> {
         (HIT_BT, (96.0, 350.0, 94.0, 34.0)),
         (HIT_REFRESH, (198.0, 350.0, 80.0, 34.0)),
         (HIT_EXIT, (w - 16.0 - 58.0, 350.0, 58.0, 34.0)),
+        (HIT_HIDE, (w - 82.0, 10.0, 34.0, 40.0)),
         (HIT_CLOSE, (w - 48.0, 10.0, 40.0, 40.0)),
     ]
 }
@@ -646,6 +663,9 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     draw_text(g, name, 68.0, 8.0, w - 68.0 - 58.0, 26.0, 18.0, true, a(C_TEXT), StringAlignmentNear);
     draw_text(g, &subtitle, 68.0, 35.0, w - 68.0 - 58.0, 18.0, 12.0, false, a(C_MUTED), StringAlignmentNear);
 
+    fill_rr(g, w - 82.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_HIDE { C_CARD3 } else { C_CARD }));
+    draw_icon(g, 0xE921, w - 67.0, 31.0, 11.0, a(if hover == HIT_HIDE { C_TEXT } else { C_MUTED }));
+
     fill_rr(g, w - 46.0, 16.0, 30.0, 30.0, [15.0; 4], a(if hover == HIT_CLOSE { C_CARD3 } else { C_CARD }));
     draw_icon(g, 0xE711, w - 31.0, 31.0, 12.0, a(if hover == HIT_CLOSE { C_TEXT } else { C_MUTED }));
 
@@ -670,7 +690,8 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     // play
     let play_cx = x2 + 23.0;
     fill_ellipse(g, play_cx, cy, 23.0, 23.0, a(if hover == HIT_PLAY { C_ACCENT2 } else { C_ACCENT }));
-    draw_icon(g, 0xE768, play_cx + 1.5, cy - 0.5, 14.5, a(0xFF0A0A0C));
+    let (play_glyph, play_dx, play_size) = if st.playing { (0xE769, 0.0, 13.0) } else { (0xE768, 1.5, 14.5) };
+    draw_icon(g, play_glyph, play_cx + play_dx, cy - 0.5, play_size, a(0xFF0A0A0C));
 
     // volume row
     let muted = st.muted;
@@ -941,6 +962,41 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &data);
 }
 
+unsafe fn show_balloon(hwnd: HWND, title: &str, msg: &str) {
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    for (i, c) in title.encode_utf16().take(data.szInfoTitle.len() - 1).enumerate() {
+        data.szInfoTitle[i] = c;
+    }
+    for (i, c) in msg.encode_utf16().take(data.szInfo.len() - 1).enumerate() {
+        data.szInfo[i] = c;
+    }
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+unsafe fn hide_to_tray(hwnd: HWND) {
+    STATE.with(|slot| {
+        if let Some(st) = slot.borrow_mut().as_mut() {
+            st.visible = false;
+            st.target = 0.0;
+            st.anim = 0.0;
+            st.hover_item = -1;
+            st.dragging_volume = false;
+            st.leave_since = None;
+        }
+    });
+    let _ = KillTimer(hwnd, TIMER_ANIM);
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    show_balloon(
+        hwnd,
+        "Bluetooth Island",
+        "Still running in the notification area. Click the tray icon to open it again.",
+    );
+}
 // ---------- helpers ----------
 
 fn point_in(pt: POINT, rc: RECT) -> bool {
@@ -1101,6 +1157,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             }
                         }
                     });
+                    // keep the play/pause button in sync with the real media state
+                    STATE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let Some(st) = slot.as_mut() else { return };
+                        if st.anim <= 0.01 {
+                            return;
+                        }
+                        if st.play_sync > 0 {
+                            st.play_sync -= 1;
+                            return;
+                        }
+                        if let Some(p) = read_playing() {
+                            if p != st.playing {
+                                st.playing = p;
+                                need_render = true;
+                            }
+                        }
+                    });
                     if need_render || changed {
                         render(hwnd);
                     }
@@ -1214,7 +1288,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             match id {
                 HIT_PREV => send_key(VK_MEDIA_PREV_TRACK.0),
-                HIT_PLAY => send_key(VK_MEDIA_PLAY_PAUSE.0),
+                HIT_PLAY => {
+                    send_key(VK_MEDIA_PLAY_PAUSE.0);
+                    STATE.with(|slot| {
+                        if let Some(st) = slot.borrow_mut().as_mut() {
+                            st.playing = !st.playing;
+                            st.play_sync = 6;
+                        }
+                    });
+                    render(hwnd);
+                }
                 HIT_NEXT => send_key(VK_MEDIA_NEXT_TRACK.0),
                 HIT_MUTE => {
                     let new_mute = STATE.with(|slot| {
@@ -1243,6 +1326,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     });
                     render(hwnd);
                 }
+                HIT_HIDE => hide_to_tray(hwnd),
                 HIT_EXIT | HIT_CLOSE => {
                     remove_tray_icon(hwnd);
                     let _ = DestroyWindow(hwnd);
@@ -1335,6 +1419,8 @@ fn main() {
                 ticks: 0,
                 leave_since: None,
                 visible: true,
+                playing: read_playing().unwrap_or(false),
+                play_sync: 0,
             });
         });
 

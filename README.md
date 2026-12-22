@@ -1,69 +1,139 @@
 # Bluetooth Island
 
-A tiny, native Windows "Dynamic Island / phone notch" for your Bluetooth speaker.
+A tiny, native Windows **"Dynamic Island / phone-notch"** for your Bluetooth speaker.
 Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no PowerShell.
+
+[![Release](https://img.shields.io/github/v/release/Pulok-Akibuzzaman/MeineBluetooth?color=3b82f6)](https://github.com/Pulok-Akibuzzaman/MeineBluetooth/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078d4.svg)](#requirements)
+[![Made with Rust](https://img.shields.io/badge/Made%20with-Rust-orange.svg)](https://www.rust-lang.org/)
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Download & Install](#download--install)
+- [How to Use](#how-to-use)
+- [Compatibility](#compatibility)
+- [Speaker Modes (RGB Light / FM / TF / AUX)](#speaker-modes-rgb-light--fm--tf--aux)
+- [Build from Source](#build-from-source)
+- [Project Structure](#project-structure)
+- [Credits](#credits)
+- [License](#license)
+
+---
 
 ## Features
 
-- **Phone-notch capsule** docked at the top-center of your primary screen.
-- **Collapsed = minimal** (24 × 12 px): a tiny capsule with only a live status dot — green when a device is connected, grey otherwise.
-- **Hover = big & readable** (≈360 × 400 px, DPI-aware and responsive): the full control panel
-  slides open with a fast spring animation and collapses quickly when the cursor leaves.
-- **Media controls** — Previous / Play-Pause / Next (sends standard AVRCP media keys, so they
-  also work with TF-card playback, FM radio and USB mode when the speaker is switched to them).
-  The play/pause button is **dynamic**: it shows ⏸ while media is playing and ▶ when paused,
-  synced with the active Windows media session (SMTC).
-- **System volume & mute** — real Windows Core Audio volume slider and mute toggle.
-- **Device info** — resolves the actual Bluetooth name (e.g. `BT SPEAKER`), MAC address and
-  active profiles (A2DP, AVRCP, HID, HFP, Serial, PAN).
-- **Product details** for the GREATNICE GTS-1468: BT 5.0, 5 W, 2″ driver, 10 m range,
-  RGB LED, 800 mAh battery, TF card ≤ 32 GB.
-- **System tray icon** with *Show / Hide Island* and *Exit*, plus an in-panel **hide button (–)**
-  that tucks the island into the notification area.
-- **Fancy app icon** embedded in the executable and used in the tray.
-- **Works for any paired Bluetooth device**; details adapt to what Windows reports.
-- **Lightweight** — about 15–20 MB RAM, low CPU, event-driven rendering.
-
-## Download & Run
-
-**➡️ [Download BluetoothIsland.exe (latest release)](https://github.com/Pulok-Akibuzzaman/MeineBluetooth/releases/latest)**
-
-Or grab the prebuilt `BluetoothIsland.exe` straight from this repository. Double-click it —
-no installation or runtime is required.
-
-- Hover over the tiny notch at the top-center of the screen to open the panel.
-- Move the cursor away to collapse it back.
-- Left-click the tray icon to show/hide the island; right-click for the menu (Exit).
-- The **–** button in the panel hides the island to the notification area; clicking the tray icon opens it again.
-
-## Controls
-
-| Button | Action |
+| | |
 | --- | --- |
-| ⏮ / ▶ / ⏭ | Previous track / Play-Pause / Next track (media keys) |
+| **Minimal collapsed notch** | 24 × 12 px capsule at the top-center of the screen with only a live status dot — green when a paired device is present, grey otherwise. |
+| **Big on hover** | Expands to a readable 360 × 400 panel (DPI-aware, auto-zooms on small screens) with a fast spring animation and collapses quickly when the cursor leaves. |
+| **Dynamic Play / Pause** | The center button shows ⏸ while media is playing and ▶ when paused, synced with the active Windows media session (SMTC). |
+| **Media keys** | Previous / Play-Pause / Next send standard AVRCP keys, so they also work with TF-card, FM radio and USB playback. |
+| **Real system volume** | Volume slider and mute toggle drive Windows Core Audio directly. |
+| **Device info** | Resolves the real Bluetooth name, MAC address and active profiles (A2DP, AVRCP, HID, HFP, Serial, PAN). |
+| **Hide to tray** | In-panel **–** button tucks the island into the notification area; click the tray icon to bring it back. |
+| **Quick settings** | *Sound* and *Bluetooth* buttons open the matching Windows Settings page directly (no console window). |
+| **Fancy icon** | Custom blue-violet app/notification icon embedded in the executable. |
+| **Lightweight** | About 20 MB RAM, low CPU, event-driven rendering, no installer or runtime required. |
+
+---
+
+## Download & Install
+
+### ⬇️ [Download BluetoothIsland.exe (latest release)](https://github.com/Pulok-Akibuzzaman/MeineBluetooth/releases/latest)
+
+1. Download `BluetoothIsland.exe` from the latest release (or the copy in this repository).
+2. Double-click it. That's it — nothing to install.
+
+> A prebuilt `BluetoothIsland.exe` is also tracked in the repository root for convenience;
+> the **Releases** page always holds the newest build.
+
+### Requirements
+
+- Windows 10 or Windows 11 (64-bit)
+- A Bluetooth adapter and a paired Bluetooth device
+- No admin rights, no installer, no external runtime
+
+---
+
+## How to Use
+
+| Action | Result |
+| --- | --- |
+| **Hover** the small notch at the top-center | Opens the full control panel |
+| Move the cursor **away** | Panel collapses back to the tiny notch |
+| **Left-click** the tray icon | Show / hide the island |
+| **Right-click** the tray icon | Menu: *Show / Hide Island*, *Exit* |
+
+### Panel controls
+
+| Control | Action |
+| --- | --- |
+| ⏮ | Previous track (media key) |
+| ▶ / ⏸ | Play / Pause — icon follows the real playback state (media key) |
+| ⏭ | Next track (media key) |
 | Speaker icon | Mute / unmute |
 | Volume slider | System master volume |
-| Sound | Opens Windows Sound settings |
-| Bluetooth | Opens Windows Bluetooth settings |
-| Refresh | Re-scans Bluetooth devices |
-| – (minimize) | Hides the island to the notification area (tray); click the tray icon to bring it back |
-| Exit | Quits the app |
-| × | Quits the app |
+| **Sound** | Opens Windows Sound settings |
+| **Bluetooth** | Opens Windows Bluetooth settings |
+| **Refresh** | Re-scans paired Bluetooth devices |
+| **–** (header) | Hides the island to the notification area (tray) |
+| **Exit** / **×** | Quits the app |
 
-## About speaker "modes" (RGB light / FM radio / TF / AUX)
+---
+
+## Compatibility
+
+**Yes — it works with any paired Bluetooth device**, not just the GREATNICE GTS-1468.
+Device discovery and every control are generic; nothing is hard-coded to one speaker.
+
+### What works with any device
+
+| Part | How it works |
+| --- | --- |
+| **Device discovery** | Reads Windows' paired Bluetooth devices from the registry (`HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM`), resolves the real user-facing name and MAC address, and attaches profiles (A2DP, AVRCP, HID, HFP, Serial, PAN). |
+| **Status dot** | Green when at least one paired Bluetooth device with a known profile is found, grey otherwise. |
+| **Media keys** | Global Windows media keys — they control whatever media app is active, with any output device. |
+| **Play / Pause state** | Read from the active Windows media session (SMTC), independent of the device. |
+| **Volume & mute** | Master volume of the current Windows default audio output (works for any speaker or headphones). |
+| **Device card** | Shows the detected device's name, address, profiles, status and output. |
+| **Panel & tray** | Identical for every device. |
+
+### What is device-specific
+
+| Item | Behaviour |
+| --- | --- |
+| **GREATNICE GTS-1468 product specs** | The *"BT 5.0 · 5W · 2″ driver · 10m range / RGB LED · 800mAh · TF ≤ 32GB"* strip only appears when the detected device name contains **GTS-1468** or **GREATNICE**. |
+| **Other A2DP devices** (headphones, soundbars, other speakers) | The panel shows a generic *Device details* card (device name + "Media keys and system volume available") instead of the GTS-1468 specs. |
+| **Non-audio devices** (mouse, keyboard, …) | Still listed with their profiles; media keys/volume remain system-wide. |
+
+### Good to know
+
+- The panel displays the **first paired A2DP device** Windows reports (A2DP devices are preferred, then sorted by name). It does not track which device is currently streaming.
+- Control of RGB light effects and the BT / FM / TF / AUX input switch is **speaker-hardware only** — see the next section.
+
+---
+
+## Speaker Modes (RGB Light / FM / TF / AUX)
 
 The GTS-1468's light modes and input sources (BT / FM / TF / USB / AUX) are handled by the
 speaker's own hardware buttons. Windows only exposes Bluetooth Classic **A2DP** (audio) and
 **AVRCP** (transport keys) for this speaker — there is no BLE vendor service or serial protocol
-that a PC app can use to switch the LED effects or the radio. The app therefore sends real
-AVRCP keys, which control playback in whichever mode the speaker is currently set to
-(for example, ⏮/⏭ change FM stations or TF tracks when you switch the speaker to FM/TF with
-its own **M** button).
+that a PC app can use to switch the LED effects or the radio.
 
-## Build from source
+The app therefore sends real AVRCP keys, which control playback in whichever mode the speaker
+is currently set to. For example, ⏮ / ⏭ change FM stations or TF tracks once you switch the
+speaker to FM/TF with its own **M** button.
 
-Requirements: Rust (stable) and a C toolchain (`gcc`/`windres`, e.g. MSYS2, Scoop or the GNU
-toolchain). The app is built with the `stable-x86_64-pc-windows-gnu` target.
+---
+
+## Build from Source
+
+**Requirements:** Rust (stable) and a C toolchain with `windres` (e.g. MSYS2, Scoop, or the GNU toolchain).
+The project is built with the `stable-x86_64-pc-windows-gnu` target.
 
 ```powershell
 git clone https://github.com/Pulok-Akibuzzaman/MeineBluetooth.git
@@ -74,25 +144,35 @@ cargo build --release
 
 `build.rs` compiles `icon.rc` with `windres` to embed `assets/icon.ico` into the executable.
 
-## Project layout
+---
+
+## Project Structure
 
 ```
-src/main.rs          Entire application (Win32 window, tray, GDI+ rendering, Core Audio)
-assets/icon.ico      Multi-size app/tray icon (embedded in the exe)
+src/main.rs          Entire application (Win32 window, tray, GDI+ rendering, Core Audio, SMTC)
+assets/icon.ico      Multi-size app / tray icon (embedded in the exe)
 icon.rc              Windows resource script
 build.rs             Embeds the icon at build time
-Cargo.toml           Dependencies and release profile
+Cargo.toml           Dependencies, metadata and release profile
 BluetoothIsland.exe  Prebuilt release binary
+LICENSE              MIT license
+README.md            This document
 ```
+
+---
 
 ## Credits
 
-- Created by **Pulok Akibuzzaman** — [github.com/Pulok-Akibuzzaman](https://github.com/Pulok-Akibuzzaman)
-- Design inspired by Atoll / dynamic-island-windows by **Fuwni** — https://github.com/Fuwni/dynamic-island-windows
-- Built with the [`windows`](https://crates.io/crates/windows) and [`winreg`](https://crates.io/crates/winreg) crates.
+- **Author:** Pulok Akibuzzaman — [github.com/Pulok-Akibuzzaman](https://github.com/Pulok-Akibuzzaman)
+- **Design inspiration:** [dynamic-island-windows](https://github.com/Fuwni/dynamic-island-windows) by Fuwni
+- **Built with:** the [`windows`](https://crates.io/crates/windows) and [`winreg`](https://crates.io/crates/winreg) crates
+
+---
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Anyone is free to use, copy, modify, merge, publish and
-distribute this software, including commercially, as long as the copyright notice and
-permission notice are kept. Contributions and forks are welcome — please keep the credits.
+**MIT** — see [LICENSE](LICENSE).
+
+Anyone is free to use, copy, modify, merge, publish and distribute this software, including
+commercially, as long as the copyright notice and permission notice are kept. Contributions
+and forks are welcome — please keep the credits.

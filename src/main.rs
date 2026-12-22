@@ -95,7 +95,11 @@ impl State {
         self.current()
             .map(|d| {
                 let n = d.name.to_lowercase();
-                n.contains("gts-1468") || n.contains("greatnice")
+                // GREATNICE GTS-1468: matches by product name or by the known
+                // unit's address (its Bluetooth name is just "BT SPEAKER").
+                n.contains("gts-1468")
+                    || n.contains("greatnice")
+                    || d.address.as_deref() == Some("20:58:0C:6E:C4:0B")
             })
             .unwrap_or(false)
     }
@@ -751,21 +755,29 @@ unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha:
     // ---------- product / device details strip ----------
     fill_rr(g, card_x, 284.0, card_w, 56.0, [18.0; 4], a(C_CARD));
     let inner = card_w - 32.0;
-    let (overline, line1, line2): (&str, String, &str) = if !connected {
-        ("DEVICE DETAILS", "Pair a Bluetooth speaker to get started".to_string(), "")
-    } else if is_speaker {
+    // Device-specific details only for the GREATNICE GTS-1468; any other
+    // paired device gets a generic card instead of wrong specs.
+    let is_gts = is_speaker && st.is_gts();
+    let (overline, line1, line2): (&str, String, String) = if !connected {
+        ("DEVICE DETAILS", "Pair a Bluetooth device to get started".to_string(), String::new())
+    } else if is_gts {
         (
             "GREATNICE GTS-1468  ·  PRODUCT DETAILS",
             "BT 5.0  ·  5W  ·  2″ driver  ·  10m range".to_string(),
-            "RGB LED  ·  800mAh  ·  TF card ≤ 32GB",
+            "RGB LED  ·  800mAh  ·  TF card ≤ 32GB".to_string(),
         )
     } else {
-        ("DEVICE DETAILS", format!("{}  ·  media controls available", name), "")
+        let detail = if is_speaker {
+            "Media keys and system volume available"
+        } else {
+            "Paired Bluetooth device"
+        };
+        ("DEVICE DETAILS", name.to_string(), detail.to_string())
     };
     draw_text(g, overline, 32.0, 290.0, inner, 12.0, 8.5, true, a(C_DIM), StringAlignmentNear);
     draw_text(g, &line1, 32.0, 302.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
     if !line2.is_empty() {
-        draw_text(g, line2, 32.0, 318.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
+        draw_text(g, &line2, 32.0, 318.0, inner, 16.0, 10.5, true, a(0xFFD1D1D6), StringAlignmentNear);
     }
 
     // ---------- footer ----------

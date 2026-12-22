@@ -3,8 +3,6 @@
 A tiny, native Windows "Dynamic Island / phone notch" for your Bluetooth speaker.
 Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no PowerShell.
 
-![Bluetooth Island](assets/icon-source.png)
-
 ## Features
 
 - **Phone-notch capsule** docked at the top-center of your primary screen.
@@ -28,8 +26,10 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 
 ## Download & Run
 
-Grab the prebuilt `BluetoothIsland.exe` from this repository and double-click it.
-No installation or runtime is required.
+**➡️ [Download BluetoothIsland.exe (latest release)](https://github.com/Pulok-Akibuzzaman/MeineBluetooth/releases/latest)**
+
+Or grab the prebuilt `BluetoothIsland.exe` straight from this repository. Double-click it —
+no installation or runtime is required.
 
 - Hover over the tiny notch at the top-center of the screen to open the panel.
 - Move the cursor away to collapse it back.
@@ -79,7 +79,6 @@ cargo build --release
 ```
 src/main.rs          Entire application (Win32 window, tray, GDI+ rendering, Core Audio)
 assets/icon.ico      Multi-size app/tray icon (embedded in the exe)
-assets/icon-source.png  Master 512x512 icon artwork
 icon.rc              Windows resource script
 build.rs             Embeds the icon at build time
 Cargo.toml           Dependencies and release profile

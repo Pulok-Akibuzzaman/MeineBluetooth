@@ -8,7 +8,7 @@ Built in Rust with pure Win32 + GDI+ rendering — no Electron, no WebView, no P
 ## Features
 
 - **Phone-notch capsule** docked at the top-center of your primary screen.
-- **Collapsed = tiny** (64 × 24 px): just the Bluetooth glyph + a live connection dot.
+- **Collapsed = minimal** (38 × 18 px): a tiny capsule with only a live status dot — green when a device is connected, grey otherwise.
 - **Hover = big & readable** (≈360 × 400 px, DPI-aware and responsive): the full control panel
   slides open with a fast spring animation and collapses quickly when the cursor leaves.
 - **Media controls** — Previous / Play-Pause / Next (sends standard AVRCP media keys, so they

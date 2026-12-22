@@ -36,8 +36,8 @@ const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
 
 // design-space (logical px at 96 DPI) dimensions
-const W_COMPACT: f32 = 64.0;
-const H_COMPACT: f32 = 24.0;
+const W_COMPACT: f32 = 38.0;
+const H_COMPACT: f32 = 18.0;
 const W_EXPANDED: f32 = 360.0;
 const H_EXPANDED: f32 = 400.0;
 
@@ -631,26 +631,17 @@ unsafe fn paint(g: *mut GpGraphics, st: &State, w: f32, h: f32) {
     }
 }
 
-unsafe fn paint_compact(g: *mut GpGraphics, st: &State, w: f32, h: f32, alpha: f32) {
-    let connected = st.connected();
-    let tile = 18.0;
-    let gap = 4.0;
-    let dot_r = 2.4;
-    let group_w = tile + gap + dot_r * 2.0;
-    let x0 = (w - group_w) / 2.0;
+unsafe fn paint_compact(g: *mut GpGraphics, _st: &State, w: f32, h: f32, alpha: f32) {
+    // Tiny capsule: just a live status dot, no icon or text.
+    let connected = _st.connected();
+    let cx = w / 2.0;
     let cy = h / 2.0;
-
-    // avatar tile
-    fill_rr(g, x0, cy - tile / 2.0, tile, tile, [6.0; 4], color_with_alpha(0xFF1E1E22, alpha));
-    let icon_color = if connected { color_with_alpha(C_ACCENT, alpha) } else { color_with_alpha(C_MUTED, alpha) };
-    draw_icon(g, 0xE702, x0 + tile / 2.0, cy - 0.5, 10.5, icon_color);
-
-    let dot_cx = x0 + tile + gap + dot_r;
+    let dot_r = 2.9;
     if connected {
-        fill_ellipse(g, dot_cx, cy, dot_r + 1.6, dot_r + 1.6, color_with_alpha(0x3332D74B, alpha));
-        fill_ellipse(g, dot_cx, cy, dot_r - 0.3, dot_r - 0.3, color_with_alpha(C_GREEN, alpha));
+        fill_ellipse(g, cx, cy, dot_r + 2.2, dot_r + 2.2, color_with_alpha(0x3332D74B, alpha));
+        fill_ellipse(g, cx, cy, dot_r, dot_r, color_with_alpha(C_GREEN, alpha));
     } else {
-        fill_ellipse(g, dot_cx, cy, dot_r - 0.3, dot_r - 0.3, color_with_alpha(C_DIM, alpha));
+        fill_ellipse(g, cx, cy, dot_r - 0.4, dot_r - 0.4, color_with_alpha(C_DIM, alpha));
     }
 }
 unsafe fn paint_expanded(g: *mut GpGraphics, st: &State, w: f32, _h: f32, alpha: f32) {
